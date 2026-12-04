@@ -174,7 +174,7 @@ def test_answer_that_is_not_a_list():
 @pytest.mark.asyncio
 async def test_fetch_state_sends_bearer_token_once():
     fetch_json = AsyncMock(return_value=(car(), None))
-    state, problem = await fetch_state(fetch_json, "http://ha.local:8123/", "tok", P, None, NOW)
+    state, problem = await fetch_state(fetch_json, "http://ha.local:8123/", "tok", P, None, lambda: NOW)
     assert problem is None and state.battery_level == 76
     fetch_json.assert_awaited_once()
     args, kwargs = fetch_json.call_args
@@ -186,7 +186,7 @@ async def test_fetch_state_sends_bearer_token_once():
 @pytest.mark.parametrize("error", ["rejected", "offline"])
 async def test_fetch_state_passes_errors_on(error):
     fetch_json = AsyncMock(return_value=(None, error))
-    state, problem = await fetch_state(fetch_json, "http://ha", "tok", P, None, NOW)
+    state, problem = await fetch_state(fetch_json, "http://ha", "tok", P, None, lambda: NOW)
     assert state is None and problem.key == error
 
 

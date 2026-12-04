@@ -333,7 +333,7 @@ class TeslaModule:
         if not (url and token and prefix):
             return self.message(self.t("setup_hass", "Set up Tesla in the module's settings: Home Assistant "
                                        "address, token and entity prefix."), "settings")
-        state, problem = await fetch_state(self.fetch_json, url, token, prefix, self.state, self.clock())
+        state, problem = await fetch_state(self.fetch_json, url, token, prefix, self.state, self.clock)
         note = None
         if problem:
             note = self.hass_note(problem, prefix)

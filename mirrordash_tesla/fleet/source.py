@@ -150,6 +150,7 @@ class TeslaSource:
             return previous
         data, error = await self._get(f"/api/1/vehicles/{vehicle['id']}/vehicle_data", billable=True,
                                     endpoints=ENDPOINTS)
+        now = self.clock()  # the answer's moment: the fetch (or a token refresh) may have waited for the screen
         self.attempted = error != "no_token"
         self.failed = self.attempted and bool(error)
         if error == "http 408":  # it fell asleep between the list and this call

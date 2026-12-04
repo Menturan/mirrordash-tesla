@@ -247,10 +247,11 @@ def _latest_update(entities: list[dict], now: datetime) -> datetime | None:
 
 
 async def fetch_state(fetch_json, url: str, token: str, prefix: str, previous: VehicleState | None,
-                      now: datetime) -> tuple[VehicleState | None, HassProblem | None]:
-    """One call to Home Assistant; (state, None) or (None, problem). `fetch_json` is the module's helper."""
+                      clock) -> tuple[VehicleState | None, HassProblem | None]:
+    """One call to Home Assistant; (state, None) or (None, problem). `fetch_json` is the module's helper. `clock`
+    is read after the answer: the mirror's fetch waits while the screen is off, possibly for hours."""
     data, error = await fetch_json(f"{url.rstrip('/')}/api/states",
                                    headers={"Authorization": f"Bearer {token}"}, timeout=10)
     if error:
         return None, HassProblem(error)
-    return to_state(data, prefix, previous, now)
+    return to_state(data, prefix, previous, clock())
