@@ -1,0 +1,233 @@
+"""Read the car from Home Assistant's REST API.
+
+The owner gives the HA address, a long-lived token and the entity prefix of the car (for example
+"my_tesla"), as created by HA's Tesla Fleet or Teslemetry integration. One GET of /api/states gives every
+entity; we keep those whose object id starts with the prefix.
+
+HA builds entity ids from the entity's English NAME, not from the integration's key, so
+"Battery level" becomes sensor.my_tesla_battery_level. The tables below are keyed by (domain, suffix) with
+the suffix being that name in snake case (checked against tesla_fleet's strings.json; Teslemetry uses
+the same names). HA may show values in the owner's units, so every number is converted from the entity's
+unit_of_measurement to metric.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from math import ceil
+
+from ..vehicle import Activity, Tires, VehicleState
+
+NOT_A_VALUE = {"unavailable", "unknown", "none", ""}
+DOORS = ("front_driver_door", "rear_driver_door", "front_passenger_door", "rear_passenger_door")
+WINDOWS = ("front_driver_window", "front_passenger_window", "rear_driver_window", "rear_passenger_window")
+DRIVING_SHIFTS = {"d", "r", "n"}  # tesla_fleet gives p/d/r/n
+
+
+@dataclass(frozen=True)
+class HassProblem:
+    """Why the car couldn't be read. `key` is for the card's message; `candidates` for the settings hint."""
+
+    key: str  # "rejected", "offline", "invalid", "no_entities", or fetch_json's own error
+    candidates: tuple[str, ...] = ()  # prefixes that look like a Tesla (they have a "battery_level")
+
+
+def _number(entity: dict | None) -> float | None:
+    if not entity or str(entity.get("state", "")).lower() in NOT_A_VALUE:
+        return None
+    try:
+        return float(entity["state"])
+    except (ValueError, TypeError):
+        return None
+
+
+def _unit(entity: dict) -> str:
+    return (entity.get("attributes") or {}).get("unit_of_measurement") or ""
+
+
+def _km(entity: dict | None) -> float | None:
+    value = _number(entity)
+    if value is None:
+        return None
+    return value * 1.609344 if _unit(entity) in ("mi", "mile", "miles") else value
+
+
+def _km_per_h(entity: dict | None) -> float | None:
+    value = _number(entity)
+    if value is None:
+        return None
+    return value * 1.609344 if _unit(entity) in ("mi/h", "mph") else value
+
+
+def _celsius(entity: dict | None) -> float | None:
+    value = _number(entity)
+    if value is None:
+        return None
+    return (value - 32) * 5 / 9 if _unit(entity) == "°F" else value
+
+
+def _bar(entity: dict | None) -> float | None:
+    value = _number(entity)
+    if value is None:
+        return None
+    factor = {"psi": 0.0689476, "kPa": 0.01, "Pa": 0.00001, "hPa": 0.001, "mbar": 0.001, "inHg": 0.0338639}
+    return round(value * factor.get(_unit(entity), 1.0), 3)
+
+
+def _kw(entity: dict | None) -> float | None:
+    value = _number(entity)
+    if value is None:
+        return None
+    return value / 1000 if _unit(entity) == "W" else value
+
+
+def _is_on(entity: dict | None) -> bool | None:
+    if not entity:
+        return None
+    state = str(entity.get("state", "")).lower()
+    if state in ("on", "open", "opening", "unlocked"):
+        return True
+    if state in ("off", "closed", "closing", "locked"):
+        return False
+    return None
+
+
+def _timestamp(text) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def candidate_prefixes(states: list) -> tuple[str, ...]:
+    """Prefixes of sensors named "..._battery_level": the likely cars, for the settings form to suggest."""
+    found = set()
+    for entity in states:
+        domain, _, object_id = str(entity.get("entity_id", "")).partition(".")
+        if domain == "sensor" and object_id.endswith("_battery_level") and len(object_id) > len("_battery_level"):
+            found.add(object_id[: -len("_battery_level")])
+    return tuple(sorted(found))
+
+
+def _entities_of_car(states: list, prefix: str) -> dict[tuple[str, str], dict]:
+    """{(domain, suffix): entity} for the entities of the car with this prefix."""
+    start = prefix + "_"
+    car = {}
+    for entity in states:
+        if not isinstance(entity, dict):
+            continue
+        domain, _, object_id = str(entity.get("entity_id", "")).partition(".")
+        if object_id.startswith(start):
+            car[(domain, object_id[len(start):])] = entity
+    return car
+
+
+def _open_parts(get) -> tuple[str, ...]:
+    parts = []
+    if any(_is_on(get("binary_sensor", name)) for name in DOORS):
+        parts.append("doors")
+    windows_open = any(_is_on(get("binary_sensor", name)) for name in WINDOWS)
+    if windows_open or _is_on(get("cover", "windows")):
+        parts.append("windows")
+    if _is_on(get("cover", "trunk")):
+        parts.append("trunk")
+    if _is_on(get("cover", "frunk")):
+        parts.append("frunk")
+    return tuple(parts)
+
+
+def _activity(get, battery_known: bool) -> Activity:
+    """Asleep wins: the "Status" connectivity sensor is off when the car sleeps or is offline. Without it,
+    a car whose battery level is unavailable is taken as asleep too."""
+    status = get("binary_sensor", "status")
+    if status is not None and _is_on(status) is False:
+        return Activity.ASLEEP
+    if status is None and not battery_known:
+        return Activity.ASLEEP
+    shift = get("sensor", "shift_state")
+    speed = _km_per_h(get("sensor", "speed"))
+    if (shift and str(shift["state"]).lower() in DRIVING_SHIFTS) or (speed or 0) > 0:
+        return Activity.DRIVING
+    if str(((get("sensor", "charging")) or {}).get("state", "")).lower() in ("charging", "starting"):
+        return Activity.CHARGING
+    return Activity.PARKED
+
+
+def _minutes_until(entity: dict | None, now: datetime) -> int | None:
+    """The "Time to full charge" sensor is a timestamp (when charging completes)."""
+    if not entity or str(entity.get("state", "")).lower() in NOT_A_VALUE:
+        return None
+    done = _timestamp(entity["state"])
+    if done is None:
+        return None
+    return max(ceil((done - now).total_seconds() / 60), 0)
+
+
+def to_state(states_json, prefix: str, previous: VehicleState | None,
+             now: datetime) -> tuple[VehicleState | None, HassProblem | None]:
+    """Turn HA's /api/states answer into a VehicleState. `now` (aware) and `previous` keep it pure:
+    the time to full charge is relative to `now`, and asleep_since survives from the previous state."""
+    if not isinstance(states_json, list):
+        return None, HassProblem("invalid")
+    car = _entities_of_car(states_json, prefix.strip().rstrip("_"))
+    # A too short prefix ("my") matches other things ("my_tesla_..." suffixes); a real car has one of these
+    if ("sensor", "battery_level") not in car and ("binary_sensor", "status") not in car:
+        return None, HassProblem("no_entities", candidate_prefixes(states_json))
+
+    used: list[dict] = []
+
+    def get(domain: str, suffix: str) -> dict | None:
+        entity = car.get((domain, suffix))
+        if entity is not None:
+            used.append(entity)
+        return entity
+
+    battery = _number(get("sensor", "battery_level"))
+    activity = _activity(get, battery is not None)
+    lock = _is_on(get("lock", "lock"))
+    climate = get("climate", "climate")
+    update = get("update", "update")
+    asleep = activity is Activity.ASLEEP
+    asleep_since = None
+    if asleep:
+        asleep_since = previous.asleep_since if previous and previous.asleep_since else now
+
+    charge_limit = _number(get("number", "charge_limit"))
+    state = VehicleState(
+        activity=activity,
+        battery_level=None if battery is None else round(battery),
+        range_km=_km(get("sensor", "battery_range")),
+        charge_limit=None if charge_limit is None else round(charge_limit),
+        charging_power_kw=_kw(get("sensor", "charger_power")),
+        charge_rate_km_per_h=_km_per_h(get("sensor", "charge_rate")),
+        minutes_to_full=_minutes_until(get("sensor", "time_to_full_charge"), now),
+        locked=None if lock is None else not lock,  # _is_on reads "unlocked" as on
+        open_parts=_open_parts(get),
+        inside_temp_c=_celsius(get("sensor", "inside_temperature")),
+        outside_temp_c=_celsius(get("sensor", "outside_temperature")),
+        climate_on=None if not climate or str(climate["state"]).lower() in NOT_A_VALUE
+        else str(climate["state"]).lower() != "off",
+        sentry_on=_is_on(get("switch", "sentry_mode")),
+        odometer_km=_km(get("sensor", "odometer")),
+        software_version=((update or {}).get("attributes") or {}).get("installed_version"),
+        tires=Tires(*(_bar(get("sensor", f"tire_pressure_{corner}"))
+                      for corner in ("front_left", "front_right", "rear_left", "rear_right"))),
+        updated_at=_latest_update(used),
+        asleep_since=asleep_since,
+    )
+    return state, None
+
+
+def _latest_update(entities: list[dict]) -> datetime | None:
+    times = [t for t in (_timestamp(e.get("last_updated")) for e in entities if e.get("last_updated")) if t]
+    return max(times).astimezone(timezone.utc) if times else None
+
+
+async def fetch_state(fetch_json, url: str, token: str, prefix: str, previous: VehicleState | None,
+                      now: datetime) -> tuple[VehicleState | None, HassProblem | None]:
+    """One call to Home Assistant; (state, None) or (None, problem). `fetch_json` is the module's helper."""
+    data, error = await fetch_json(f"{url.rstrip('/')}/api/states",
+                                   headers={"Authorization": f"Bearer {token}"}, timeout=10)
+    if error:
+        return None, HassProblem(error)
+    return to_state(data, prefix, previous, now)
