@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Tesla",
+  "description": "Your Tesla's battery, charging and status, from Tesla's Fleet API or Home Assistant",
+  "requires_mirrordash": "0.21",
+  "type": "object",
+  "properties": {
+    "api_key": {
+      "type": "string",
+      "format": "password",
+      "default": "",
+      "title": "API key",
+      "description": "Your key from the service's website. The module's README says where to get one."
+    },
+    "location": {
+      "type": "string",
+      "default": "Stockholm",
+      "title": "Location",
+      "description": "What to look up."
+    },
+    "interval": {
+      "type": "integer",
+      "default": 600,
+      "title": "Update interval",
+      "unit": "s",
+      "description": "Time between updates. Stay within the service's request limits."
+    },
+    "layout": {
+      "type": "string",
+      "default": "list",
+      "enum": ["list", "grid"],
+      "enum_titles": ["Rows", "Side by side"],
+      "title": "Look",
+      "description": "How the values are shown."
+    },
+    "device_url": {
+      "type": "string",
+      "format": "lan-url",
+      "default": "",
+      "title": "Device at Home",
+      "description": "Optional: the address of a device on your home network whose answer is shown, e.g. http://192.168.1.20/status."
+    },
+    "token": {
+      "type": "string",
+      "format": "password",
+      "default": "",
+      "title": "Access token",
+      "description": "Optional: lets a phone shortcut or Home Assistant send a value to the module (see its README). Empty: nobody can."
+    },
+    "relay_pin": {
+      "type": "integer",
+      "default": 0,
+      "title": "Relay GPIO Pin",
+      "description": "Optional: the GPIO (BCM) number of a relay that a double press on the mirror's button switches. 0: none."
+    }
+  },
+  "exposes": {
+    "value": {"type": "sensor", "title": "Value"},
+    "relay": {"type": "switch", "title": "Relay", "control": true},
+    "update": {"type": "button", "title": "Update now", "control": true}
+  }
+}

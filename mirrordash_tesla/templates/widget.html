@@ -1,0 +1,57 @@
+<!-- Built from the component library at http://localhost:8000/design. Each part is marked like plugin.py's. -->
+
+<!-- ── Your own CSS ── only this module gets it; use the mirror's colours, never a background -->
+<style>
+    .since { color: var(--color-dimmed-charcoal); }
+</style>
+
+<div class="flex-column">
+    {% if show_header %}
+    <h2 class="module-header">{{ heading or translations.get("title", "Tesla") }}</h2>
+    {% endif %}
+    {% if data %}
+    <span class="display-lg">{{ data.value }}</span>
+    {% if layout == "grid" %}
+    <div class="stats-grid">
+        {% for label, value in data.rows %}
+        <div class="stats-grid__item">
+            <span class="stats-grid__value">{{ value }}</span>
+            <span class="stats-grid__label">{{ label }}</span>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
+    <div class="data-list">
+        {% for label, value in data.rows %}
+        <div class="data-list__item">
+            <span class="data-list__label">{{ label }}</span>
+            <span class="data-list__value">{{ value }}</span>
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+    {% endif %}
+    {% if since %}
+    <span class="since" data-since="{{ since }}" data-text="{{ translations.get('minutes_ago', '{n} min ago') }}"></span>
+    {% endif %}
+    {% if message %}
+    <div class="module-message"><i data-lucide="{{ icon }}"></i><span>{{ message }}</span></div>
+    {% endif %}
+</div>
+
+<!-- ── Your own script ── it gets root (this module's part of the page) and runs again with every update -->
+<script>
+    const since = root.querySelector('.since');
+    function tick() {
+        clearTimeout(root._timer);  // the timer of the previous update
+        if (!since) return;
+        const minutes = Math.floor((Date.now() - Number(since.dataset.since)) / 60000);
+        since.textContent = since.dataset.text.replace('{n}', minutes);
+        // While a video plays on the mirror, change nothing more often than once a minute, on the minute
+        const playing = root.host.hasAttribute('data-video-is-playing');
+        root._timer = setTimeout(tick, playing ? 60000 - Date.now() % 60000 : 30000);
+    }
+    tick();
+    removeEventListener('mirrordash:video_is_playing', root._onVideo);
+    addEventListener('mirrordash:video_is_playing', root._onVideo = tick);
+</script>

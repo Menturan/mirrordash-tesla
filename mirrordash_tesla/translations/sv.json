@@ -1,0 +1,14 @@
+{
+  "title": "Tesla",
+  "missing_key": "Exempeldata. Lägg till en API-nyckel i modulens inställningar.",
+  "key_rejected": "API-nyckeln godkändes inte. Kontrollera den i modulens inställningar.",
+  "offline": "Når inte tjänsten.",
+  "fetch_failed": "Kunde inte uppdatera.",
+  "last_updated": "Senast uppdaterad {time}.",
+  "minutes_ago": "för {n} min sedan",
+  "sent": "Skickat",
+  "device": "Hemma",
+  "relay": "Relä",
+  "on": "På",
+  "off": "Av"
+}
