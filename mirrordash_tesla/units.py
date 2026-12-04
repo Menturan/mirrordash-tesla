@@ -39,7 +39,7 @@ def _round_half_up(value: float) -> int:
     return math.floor(value + 0.5)
 
 
-def _number(value: float, decimals: int, language: str) -> str:
+def format_number(value: float, decimals: int, language: str) -> str:
     """Grouped and with the language's separators: sv "1 234,5" (narrow space, comma), en "1,234.5"."""
     factor = 10 ** decimals
     rounded = _round_half_up(abs(value) * factor) / factor
@@ -51,11 +51,11 @@ def _number(value: float, decimals: int, language: str) -> str:
 
 def format_distance(km: float, unit: str, language: str) -> str:
     """"1 234 km", "767 mi", "31 mil": always whole numbers, a distance on a card needs no more."""
-    return f"{_number(convert_km(km, unit), 0, language)} {unit_label(unit)}"
+    return f"{format_number(convert_km(km, unit), 0, language)} {unit_label(unit)}"
 
 
 def format_rate(km_per_h: float, unit: str, language: str) -> str:
     """Range added per hour of charging: "+ 38 km/h", "+ 24 mi/h", "+ 3,8 mil/h".
     Mil gets a decimal because the values are small (a whole number would show 4 for 3.8)."""
     decimals = 1 if unit == "mil" else 0
-    return f"+ {_number(convert_km(km_per_h, unit), decimals, language)} {RATE_LABELS.get(unit, 'km/h')}"
+    return f"+ {format_number(convert_km(km_per_h, unit), decimals, language)} {RATE_LABELS.get(unit, 'km/h')}"

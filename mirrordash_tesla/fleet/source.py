@@ -9,10 +9,10 @@ import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 
+from ..units import KM_PER_MILE
 from ..vehicle import Activity, Tires, VehicleState
 from .auth import AUDIENCE_EU, now_utc
 
-KM_PER_MILE = 1.609344
 MAX_WAIT = 3600  # seconds at most that a 429's Retry-After stops the calls
 DEFAULT_WAIT = 300  # a 429 without a usable Retry-After
 ENDPOINTS = "charge_state;climate_state;vehicle_state;drive_state"  # no location_data: no location is read

@@ -1,106 +1,32 @@
 import asyncio
-import html
 import logging
-import socket
 import tempfile
-from dataclasses import fields as dataclass_fields
-from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import segno
 from fastapi import APIRouter  # on the mirror already: not in pyproject's dependencies
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 
 from .budget import Budget
+from .card import CardBuilder
 from .fields import DEFAULTS
-from .fleet.auth import AUDIENCE_EU, AUDIENCE_NA, LOGIN_NEEDED, TeslaAuth, now_utc
+from .fleet.auth import AUDIENCE_EU, AUDIENCE_NA, TeslaAuth, now_utc
 from .fleet.partner import PartnerRegistration
 from .fleet.source import TeslaSource
 from .hass.source import fetch_state
-from .insurance import InsuranceStore, insurance_status
+from .insurance import InsuranceStore
+from .login import mirror_address, page, qr_svg
+from .parse import parse_date, parse_float, to_km
 from .state_store import StateStore
-from .units import KM_PER_MIL, KM_PER_MILE, _number, convert_km, format_distance, format_rate, resolve_unit, unit_label
-from .vehicle import Activity, Tires, VehicleState
+from .units import resolve_unit
+from .vehicle import Activity
+from .vehicle_logic import merge_asleep, pick_vehicle
 
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
-LOW_BATTERY = 20  # % below which the card warns
-LOW_PRESSURE_BAR = 2.5  # a tyre below this is drawn in the error colour
 PROBLEM_RETRY = Activity.PARKED  # after a failed poll: wait as long as for a parked car (pacing-aware)
 PARTNER_RETRY_SECONDS = 600  # a failed partner registration is tried again this often, not at every render
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
-CHARGING_FIGURES = ("charging_power_kw", "charge_rate_km_per_h", "minutes_to_full")
-OPEN_PARTS = ("doors", "windows", "trunk", "frunk")
-
-
-def mirror_address() -> str:
-    """The mirror's address on the home network, for the phone that scans the login code: not every phone finds
-    mirrordash.local. Connecting a UDP socket sends nothing, it only picks the way out (and so the address)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        try:
-            s.connect(("192.0.2.1", 80))  # TEST-NET-1: never reached, any address outside works
-            return s.getsockname()[0]
-        except OSError:
-            return "mirrordash.local"  # no network yet
-
-
-def qr_svg(text: str) -> str:
-    """A QR code as an inline SVG that scales with its box, dark on light: every phone's camera reads that."""
-    return segno.make(text, error="m").svg_inline(dark="#000", light="#fff", border=2, omitsize=True)
-
-
-def to_km(value: float, unit: str) -> float:
-    """The inverse of units.convert_km: what the owner typed in the card's unit, as kilometres."""
-    return value * {"miles": KM_PER_MILE, "mil": KM_PER_MIL}.get(unit, 1.0)
-
-
-def merge_asleep(new: VehicleState, previous: VehicleState | None) -> VehicleState:
-    """A sleeping car keeps its last known values: whatever the source left empty comes from the previous state
-    (Home Assistant marks values unavailable while the car sleeps). Charging figures are never carried over."""
-    if previous is None or new.activity != Activity.ASLEEP:
-        return new
-    values = {f.name: getattr(previous, f.name) for f in dataclass_fields(VehicleState)
-              if getattr(new, f.name) is None
-              and f.name not in ("tires", "asleep_since", "open_parts", *CHARGING_FIGURES)}
-    tires = Tires(*(n if n is not None else p for n, p in zip(
-        (new.tires.front_left, new.tires.front_right, new.tires.rear_left, new.tires.rear_right),
-        (previous.tires.front_left, previous.tires.front_right, previous.tires.rear_left, previous.tires.rear_right))))
-    return replace(new, **values, tires=tires, open_parts=new.open_parts or previous.open_parts,
-                   charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
-
-
-def pick_vehicle(vehicles: list[dict], wanted: str) -> dict | None:
-    """The car whose VIN or name is `wanted` (case-insensitive); the first one when nothing is wanted."""
-    wanted = wanted.strip().lower()
-    if not wanted:
-        return vehicles[0] if vehicles else None
-    for vehicle in vehicles:
-        if wanted in ((vehicle.get("vin") or "").lower(), (vehicle.get("display_name") or "").lower()):
-            return vehicle
-    return None
-
-
-def _date(text) -> date | None:
-    try:
-        return date.fromisoformat(str(text).strip())
-    except ValueError:
-        return None
-
-
-def _float(value) -> float | None:
-    try:
-        return float(value) if value not in (None, "") else None
-    except (TypeError, ValueError):
-        return None
-
-
-def page(text: str) -> HTMLResponse:
-    """The little page the login callback shows in the phone's browser: no scripts, no assets."""
-    body = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>Tesla</title><body style="font-family:sans-serif;max-width:30em;margin:3em auto;padding:0 1em">'
-            f'<h1>Tesla</h1><p>{html.escape(text)}</p></body>')
-    return HTMLResponse(body)
 
 
 class TeslaModule:
@@ -128,8 +54,8 @@ class TeslaModule:
         # ── What to show ──
         self.unit = resolve_unit(config.get("unit"), globals_)
         self.fields = set(config.get("fields", DEFAULTS))
-        self.insurance_start = _date(config.get("insurance_start", ""))
-        odometer, allowed = _float(config.get("insurance_odometer")), _float(config.get("insurance_allowed"))
+        self.insurance_start = parse_date(config.get("insurance_start", ""))
+        odometer, allowed = parse_float(config.get("insurance_odometer")), parse_float(config.get("insurance_allowed"))
         self.insurance_odometer = None if odometer is None else to_km(odometer, self.unit)
         self.insurance_allowed = None if allowed is None else to_km(allowed, self.unit)
 
@@ -164,27 +90,21 @@ class TeslaModule:
         self.hass_token = config.get("token", "").strip()
         self.hass_prefix = config.get("prefix", "").strip()
 
+        # ── What the card draws ── translate is the mirror's and arrives after __init__: looked up at call time
+        self.card = CardBuilder(
+            translate=lambda key, default: self.translate(key, default), language=self.language, tz=self.tz,
+            time_format=self.time_format, fahrenheit=self.fahrenheit, unit=self.unit, fields=self.fields,
+            clock=lambda: self.clock(), budget=self.budget, show_api=self.source_kind == "fleet",
+            insurance_start=self.insurance_start, insurance_odometer=self.insurance_odometer,
+            insurance_allowed=self.insurance_allowed, insurance_store=self.insurance_store)
+
         # ── Your own web address ── the Tesla login
         self.router = APIRouter()
         self.router.get("/login")(self.login)
         self.router.get("/callback")(self.callback)
 
-    # ── Text and formatting ──
     def t(self, key: str, default: str, **values) -> str:
         return self.translate(key, default).format(**values)
-
-    def clock_text(self, moment: datetime) -> str:
-        local = moment.astimezone(self.tz)
-        if self.time_format == "12h":
-            return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
-        return f"{local.hour:02d}:{local.minute:02d}"
-
-    def temperature(self, celsius: float) -> str:
-        value = celsius * 9 / 5 + 32 if self.fahrenheit else celsius
-        return f"{_number(value, 0, self.language)} °{'F' if self.fahrenheit else ''}"
-
-    def number(self, value: float, decimals: int = 0) -> str:
-        return _number(value, decimals, self.language)
 
     # ── Logging in ──
     def login_address(self) -> str:
@@ -314,140 +234,13 @@ class TeslaModule:
             return text
         return self.t("hass_error", "Couldn't read Home Assistant.")
 
-    # ── Cards ──
+    # ── Cards ── the context comes from CardBuilder, the template from the mirror
     def message(self, text: str, icon: str) -> str:
-        return self.render_template("widget.html", kind="message", message={"text": text, "icon": icon})
+        return self.render_template("widget.html", kind="message", message=self.card.message(text, icon))
 
     def login_card(self) -> str:
         url = self.login_address()
-        login = {
-            "status": self.t("login_status", "Not connected"), "heading": self.t("login_heading", "Log in"),
-            "text": self.t("login_text", "Connect the car to see charging and range here."),
-            "open": self.t("login_open", "Or open"), "url": url, "qr": qr_svg(url),
-            "hint": self.t("login_hint", "Scan the QR code with your phone. You only do this once."),
-        }
-        return self.render_template("widget.html", kind="login", login=login)
-
-    def status_line(self, state: VehicleState) -> dict:
-        t, show = self.t, self.fields
-        lock = None
-        if "locked" in show and state.locked is not None:
-            lock = t("locked", "Locked") if state.locked else t("unlocked", "Unlocked")
-        if state.activity == Activity.CHARGING:
-            parts = [t("charging", "Charging")]
-            if state.charging_power_kw is not None:
-                parts.append(f"{self.number(state.charging_power_kw, 1)} kW")
-            if state.minutes_to_full is not None:
-                parts.append(t("full_at", "full {time}", time=self.clock_text(
-                    self.clock() + timedelta(minutes=state.minutes_to_full))))
-            return {"text": " · ".join(parts), "icon": "zap", "cls": "is-charging"}
-        if state.activity == Activity.DRIVING:
-            return {"text": t("driving", "Driving"), "icon": None, "cls": "driving"}
-        if state.activity == Activity.ASLEEP:
-            text = (t("asleep_since", "Asleep since {time}", time=self.clock_text(state.asleep_since))
-                    if state.asleep_since else t("asleep", "Asleep"))
-            return {"text": text, "icon": "moon", "cls": "asleep"}
-        if state.activity == Activity.PARKED:
-            return {"text": " · ".join([t("parked", "Parked"), *([lock] if lock else [])]), "icon": None, "cls": ""}
-        return {"text": t("no_data", "Waiting for the car's data"), "icon": None, "cls": "asleep"}
-
-    def chips(self, state: VehicleState) -> list[dict]:
-        t, show = self.t, self.fields
-        chips = []
-        if "locked" in show and state.locked is not None:
-            chips.append({"icon": "lock" if state.locked else "lock-open",
-                          "text": t("locked", "Locked") if state.locked else t("unlocked", "Unlocked"), "cls": ""})
-        if "sentry" in show and state.sentry_on is not None:
-            chips.append({"icon": "eye", "text": t("sentry_on", "Sentry on") if state.sentry_on
-                          else t("sentry_off", "Sentry off"), "cls": "" if state.sentry_on else "off"})
-        if "climate" in show and state.climate_on is not None:
-            chips.append({"icon": "fan", "text": t("climate_on", "Climate on") if state.climate_on
-                          else t("climate_off", "Climate off"), "cls": "" if state.climate_on else "off"})
-        if "open_parts" in show and state.open_parts:
-            parts = ", ".join(t(f"part_{p}", p) for p in state.open_parts if p in OPEN_PARTS)
-            chips.append({"icon": "triangle-alert", "text": t("open_parts", "Open: {parts}", parts=parts),
-                          "cls": "warn"})
-        return chips
-
-    def stats(self, state: VehicleState) -> list[dict]:
-        t, show = self.t, self.fields
-        stats = []
-        if "power" in show and state.charging_power_kw is not None:
-            stats.append((t("label_power", "Power"), f"{self.number(state.charging_power_kw, 1)} kW"))
-        if "time_to_full" in show and state.minutes_to_full is not None:
-            stats.append((t("label_full", "Full"), self.clock_text(
-                self.clock() + timedelta(minutes=state.minutes_to_full))))
-        if "inside_temp" in show and state.inside_temp_c is not None:
-            stats.append((t("label_inside", "Inside"), self.temperature(state.inside_temp_c)))
-        if "outside_temp" in show and state.outside_temp_c is not None:
-            stats.append((t("label_outside", "Outside"), self.temperature(state.outside_temp_c)))
-        return [{"label": label, "value": value} for label, value in stats]
-
-    def side_stats(self, state: VehicleState) -> list[dict]:
-        t, show = self.t, self.fields
-        stats = []
-        if "odometer" in show and state.odometer_km is not None:
-            stats.append((t("label_odometer", "Odometer"), format_distance(state.odometer_km, self.unit, self.language)))
-        if "software" in show and state.software_version:
-            stats.append((t("label_software", "Software"), state.software_version))
-        return [{"label": label, "value": value} for label, value in stats]
-
-    def insurance(self, state: VehicleState, dim: bool) -> dict | None:
-        if "insurance" not in self.fields:
-            return None
-        today = self.clock().astimezone(self.tz).date()
-        status = insurance_status(self.insurance_start, self.insurance_odometer, self.insurance_allowed,
-                                  state.odometer_km, today, self.insurance_store)
-        if status is None:
-            return None
-        left = format_distance(abs(status.remaining_km), self.unit, self.language)
-        return {
-            "label": self.t("label_insurance", "Insurance"),
-            "value": self.t("insurance_left", "{value} left", value=left) if status.remaining_km >= 0
-            else self.t("insurance_over", "{value} over", value=left),
-            "of": self.t("insurance_of", "of {total}", total=self.number(convert_km(status.allowed_km, self.unit))),
-            "fill": round(min(status.used_share, 1) * 100, 1), "marker": round(status.expected_share * 100, 1),
-            "ahead": status.ahead, "cls": "is-warnline" if status.ahead else "is-dim" if dim else "is-ins",
-        }
-
-    def tires(self, state: VehicleState) -> dict | None:
-        values = [state.tires.front_left, state.tires.front_right, state.tires.rear_left, state.tires.rear_right]
-        if "tires" not in self.fields or all(v is None for v in values):
-            return None
-        return {"label": self.t("label_tires", "Tyre pressure (bar)"),
-                "pressures": [self.number(v, 1) if v is not None else "–" for v in values],
-                "low": [v is not None and v < LOW_PRESSURE_BAR for v in values]}
+        return self.render_template("widget.html", kind="login", login=self.card.login(url, qr_svg(url)))
 
     def data_card(self, note: str | None = None) -> str:
-        """The card for self.state; `note` (a problem) replaces the status line and dims the values."""
-        state, t = self.state, self.t
-        if note:  # what is old is not "charging at 7 kW, full at 14:40" any more
-            state = replace(state, charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
-        charging = state.activity == Activity.CHARGING
-        low = state.battery_level is not None and state.battery_level < LOW_BATTERY and not charging
-        dim = state.activity == Activity.ASLEEP or bool(note)
-        level = state.battery_level
-        limit = state.charge_limit if "charge_limit" in self.fields else None
-        hero_cls = "is-dim" if dim else "is-charging" if charging else "is-low" if low else ""
-        rate = (format_rate(state.charge_rate_km_per_h, self.unit, self.language)
-                if "rate" in self.fields and charging and state.charge_rate_km_per_h is not None else None)
-        status = ({"text": note, "icon": "triangle-alert", "cls": "err"} if note
-                  else self.status_line(state) if "status_line" in self.fields else None)
-        used, api_limit = self.budget.used, self.budget.monthly_limit
-        card = {
-            "status": status, "dim": dim, "cls": hero_cls,
-            "hero": {"pct": str(level) if level is not None else "–",
-                     "range": self.number(convert_km(state.range_km, self.unit)) if state.range_km is not None else None,
-                     "unit": unit_label(self.unit), "rate": rate},
-            "led": {"fill": level or 0, "limit": limit,
-                    "label": t("limit", "Limit {n} %", n=limit) if limit else None},
-            "low_message": t("low_battery", "Low battery") if low else None,
-            "chips": self.chips(state), "stats": self.stats(state), "insurance": self.insurance(state, dim),
-            "side_stats": self.side_stats(state), "tires": self.tires(state),
-            "footer": {"updated": t("updated", "Last updated {time}", time=self.clock_text(state.updated_at))
-                       if state.updated_at else None,
-                       "api": t("api_used", "API {used}/{limit}", used=self.number(used), limit=self.number(api_limit))
-                       if self.source_kind == "fleet" else None,
-                       "api_error": self.source_kind == "fleet" and self.budget.exhausted},
-        }
-        return self.render_template("widget.html", kind="data", card=card)
+        return self.render_template("widget.html", kind="data", card=self.card.data(self.state, note))

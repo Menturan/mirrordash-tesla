@@ -10,7 +10,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from mirrordash_tesla import plugin
-from mirrordash_tesla.plugin import TeslaModule, merge_asleep, pick_vehicle
+from mirrordash_tesla.plugin import TeslaModule
+from mirrordash_tesla.vehicle_logic import merge_asleep, pick_vehicle
 from mirrordash_tesla.vehicle import Activity, Tires, VehicleState
 
 from .fleet_helpers import NOW, Answer
