@@ -4,7 +4,9 @@ import html
 import socket
 
 import segno
-from fastapi.responses import HTMLResponse  # fastapi is on the mirror already: not in pyproject's dependencies
+from fastapi.responses import (
+    HTMLResponse,  # fastapi is on the mirror already: not in pyproject's dependencies
+)
 
 
 def mirror_address() -> str:

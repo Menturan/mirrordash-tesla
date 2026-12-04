@@ -1,33 +1,19 @@
 """The monthly request budget that paces Fleet API calls.
 
-Every Fleet API request (status below 500) is billed, and Tesla's monthly discount covers only so much,
-so the owner sets a number of requests per month. We poll as often as the car's activity deserves, and
-slow down whenever the month's spending runs ahead of a straight line from 0 at the start of the month
-to the limit at its end. Once the limit is reached we wait for the next month.
+Only `vehicle_data` requests are billable and counted (also a 408 from it); the vehicle list is believed to
+be free (see fleet/poller.py) and is never recorded. The owner sets a number of requests per month. The poller
+reads as often as the car's activity deserves (its base spacing), and spacing() stretches that whenever the
+month's spending runs ahead of a straight line from 0 at the start of the month to the limit at its end: then
+the remaining seconds are divided by the remaining requests, so continuous polling can never use the budget up
+before the month ends. Once the limit is reached we wait for the next month.
 """
 
-import json
 import os
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .vehicle import Activity
+from . import jsonfile
 
-# Seconds between polls with no pacing pressure. Driving changes fast and is what the owner watches;
-# charging changes slowly (percent per few minutes); a parked car hardly changes; an asleep car stays
-# asleep for a long time and every poll of it costs as much as any other.
-BASE_INTERVALS = {
-    Activity.DRIVING: 60,
-    Activity.CHARGING: 120,
-    Activity.PARKED: 300,
-    Activity.ASLEEP: 900,
-    Activity.UNKNOWN: 900,
-}
-# Early in the month a single request is a big share of "elapsed time", which would stretch absurdly.
-# Treat the month as at least this far along when comparing.
-MIN_ELAPSED_SHARE = 0.02
-# Never slow down by more than this factor (the exhausted case is handled separately).
-MAX_STRETCH = 10.0
 STORE_FILE = "budget.json"
 
 
@@ -39,7 +25,7 @@ class Budget:
         self.clock = clock
         try:
             self.tz = ZoneInfo(tz)
-        except Exception:  # unknown zone name: UTC is a harmless fallback
+        except (ZoneInfoNotFoundError, ValueError):  # unknown zone name: UTC is a harmless fallback
             self.tz = ZoneInfo("UTC")
         self._month, self._used = self._load()
         self._roll()
@@ -48,23 +34,14 @@ class Budget:
         return self.clock().astimezone(self.tz)
 
     def _load(self) -> tuple[str | None, int]:
-        if not self.path:
-            return None, 0
+        data = jsonfile.load(self.path)
         try:
-            with open(self.path, encoding="utf-8") as file:
-                data = json.load(file)
             return str(data["month"]), int(data["used"])
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             return None, 0
 
     def _save(self) -> None:
-        if not self.path:
-            return
-        try:
-            with open(self.path, "w", encoding="utf-8") as file:
-                json.dump({"month": self._month, "used": self._used}, file)
-        except OSError:
-            pass
+        jsonfile.save(self.path, {"month": self._month, "used": self._used})
 
     def _roll(self) -> None:
         """A new calendar month (in the mirror's time zone) starts again at zero."""
@@ -97,13 +74,15 @@ class Budget:
         following = (start + timedelta(days=32)).replace(day=1)  # local midnight, so DST can't skew it
         return start, following
 
-    def next_interval(self, activity: Activity) -> float:
-        """Seconds until the next allowed poll."""
+    def spacing(self, base: float) -> float:
+        """Seconds until the next billable read: `base` while spending is at or behind the straight-line plan,
+        else at least remaining seconds / remaining requests. Exhausted: the seconds until the next month."""
         start, following = self._month_bounds()
+        now = self._now().timestamp()
+        left = following.timestamp() - now  # real seconds, DST-safe
         if self.exhausted:
-            return following.timestamp() - self._now().timestamp()  # real seconds, DST-safe
-        base = BASE_INTERVALS.get(activity, BASE_INTERVALS[Activity.UNKNOWN])
-        elapsed = (self._now().timestamp() - start.timestamp()) / (following.timestamp() - start.timestamp())
-        spent = self.used / self.monthly_limit
-        ratio = spent / max(elapsed, MIN_ELAPSED_SHARE)  # above 1: ahead of the straight-line plan
-        return base * min(max(ratio, 1.0), MAX_STRETCH)
+            return left
+        elapsed = (now - start.timestamp()) / (following.timestamp() - start.timestamp())
+        if self.used / self.monthly_limit <= elapsed:
+            return base
+        return max(base, left / self.remaining)

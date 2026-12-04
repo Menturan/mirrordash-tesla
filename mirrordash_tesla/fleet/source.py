@@ -1,8 +1,11 @@
 """Reading the car from the Fleet API without ever waking it.
 
-list_vehicles says online/asleep/offline for free of waking; vehicle_data on a sleeping car WOULD wake it,
-so read() asks only when the list says "online". Every call counts toward Tesla's monthly bill: on_request()
-is called once for each billable request (any answer with a status below 500; a timeout or a 5xx isn't).
+list_vehicles says online/asleep/offline without waking the car; vehicle_data on a sleeping car WOULD wake it,
+so read() asks only when the list says "online". The list is believed to be free (Home Assistant's
+integration, TeslaMate and tesla-rs treat it so; Tesla's docs are not explicit) and does not keep the car
+awake, so it is NOT counted. Only vehicle_data counts toward Tesla's monthly bill: on_request() is called once
+per vehicle_data request that got any answer below 500 (a 408 included; a timeout or a 5xx isn't). When to
+call either is decided in poller.py.
 """
 
 import re
@@ -85,8 +88,9 @@ class TeslaSource:
         self.busy_until: datetime | None = None  # after a 429: no calls till then
         self.problem: str | None = None  # of the last call: "login_needed", "unavailable", "rate_limited"
 
-    async def _get(self, path: str, **params):
-        """(data, error), or (None, "no_token") with self.problem set when there is no token."""
+    async def _get(self, path: str, billable: bool = False, **params):
+        """(data, error), or (None, "no_token") with self.problem set when there is no token. Only a
+        `billable` call (vehicle_data) is counted."""
         token, problem = await self.get_token()
         if not token:
             self.problem = problem
@@ -94,7 +98,7 @@ class TeslaSource:
         answer = await self.fetch_json(f"{self.audience}{path}", headers={"Authorization": f"Bearer {token}"},
                                        params=params or None, max_age=0)
         data, error = answer
-        if is_billable(error) and self.on_request:
+        if billable and is_billable(error) and self.on_request:
             self.on_request()
         if error == "rejected" and self.on_unauthorized:
             self.on_unauthorized()
@@ -113,7 +117,7 @@ class TeslaSource:
                         else "login_needed" if error == "rejected" else "unavailable")
 
     async def list_vehicles(self) -> list[dict] | None:
-        """[{id, vin, display_name, state}], or None with self.problem set."""
+        """[{id, vin, display_name, state}], or None with self.problem set. Free: not counted."""
         if self._is_busy():
             self.problem = "rate_limited"
             return None
@@ -134,7 +138,8 @@ class TeslaSource:
         if self._is_busy():
             self.problem = "rate_limited"
             return previous or VehicleState()
-        data, error = await self._get(f"/api/1/vehicles/{vehicle['id']}/vehicle_data", endpoints=ENDPOINTS)
+        data, error = await self._get(f"/api/1/vehicles/{vehicle['id']}/vehicle_data", billable=True,
+                                    endpoints=ENDPOINTS)
         if error == "http 408":  # it fell asleep between the list and this call
             self.problem = None
             return asleep_state(previous, now)

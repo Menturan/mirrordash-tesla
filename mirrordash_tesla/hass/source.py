@@ -12,7 +12,7 @@ unit_of_measurement to metric.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from math import ceil
 
 from ..vehicle import Activity, Tires, VehicleState
@@ -93,10 +93,10 @@ def _is_on(entity: dict | None) -> bool | None:
 
 def _timestamp(text) -> datetime | None:
     try:
-        parsed = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(str(text))  # Python 3.11+ reads a trailing "Z"
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def candidate_prefixes(states: list) -> tuple[str, ...]:
@@ -220,7 +220,7 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
 
 def _latest_update(entities: list[dict]) -> datetime | None:
     times = [t for t in (_timestamp(e.get("last_updated")) for e in entities if e.get("last_updated")) if t]
-    return max(times).astimezone(timezone.utc) if times else None
+    return max(times).astimezone(UTC) if times else None
 
 
 async def fetch_state(fetch_json, url: str, token: str, prefix: str, previous: VehicleState | None,

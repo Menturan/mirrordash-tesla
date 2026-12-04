@@ -41,7 +41,7 @@ Give a start date (`YYYY-MM-DD`), the odometer on that day and the allowed dista
 
 ## Costs (Fleet API)
 
-Tesla bills Fleet API calls, so the module is careful: it counts every billed call, **never wakes the car**, polls driving and charging more often than a parked or sleeping car, slows down when the month runs ahead of **Requests per month** (default 4500), pauses while the mirror's screen is off, and shows `API used/limit` in the footer. When the budget is used up it keeps the last values until next month. Check Tesla's site for current prices and the discount for individuals. Home Assistant costs nothing extra here.
+Tesla bills Fleet API calls, so the module is careful: it **never wakes the car**, leaves a parked car alone for 21 minutes so it can fall asleep, reads every 3 minutes while driving and every 10 while charging, counts the billed data calls and spreads what is left of **Requests per month** (default 4500) over the rest of the month so it never runs out early, pauses while the mirror's screen is off, and shows `API used/limit` in the footer. When the budget is used up it keeps the last values until next month. Check Tesla's site for current prices and the discount for individuals. Home Assistant costs nothing extra here.
 
 ## Charging animation
 

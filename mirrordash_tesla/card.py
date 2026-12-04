@@ -14,6 +14,13 @@ LOW_PRESSURE_BAR = 2.5  # a tyre below this is drawn in the error colour
 OPEN_PARTS = ("doors", "windows", "trunk", "frunk")
 
 
+def _hero_class(dim: bool, charging: bool, low: bool) -> str:
+    """The colour class of the big battery figure."""
+    if dim:
+        return "is-dim"
+    return "is-charging" if charging else "is-low" if low else ""
+
+
 class CardBuilder:
     def __init__(self, *, translate, language: str, tz: ZoneInfo, time_format: str, fahrenheit: bool, unit: str,
                  fields: set, clock, budget, show_api: bool, insurance_start: date | None,
@@ -60,77 +67,106 @@ class CardBuilder:
 
     def data(self, state: VehicleState, note: str | None = None) -> dict:
         """The card for `state`; `note` (a problem) replaces the status line and dims the values."""
-        t = self.t
         if note:  # what is old is not "charging at 7 kW, full at 14:40" any more
             state = replace(state, charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
         charging = state.activity == Activity.CHARGING
         low = state.battery_level is not None and state.battery_level < LOW_BATTERY and not charging
         dim = state.activity == Activity.ASLEEP or bool(note)
-        level = state.battery_level
-        limit = state.charge_limit if "charge_limit" in self.fields else None
-        hero_cls = "is-dim" if dim else "is-charging" if charging else "is-low" if low else ""
-        rate = (format_rate(state.charge_rate_km_per_h, self.unit, self.language)
-                if "rate" in self.fields and charging and state.charge_rate_km_per_h is not None else None)
-        status = ({"text": note, "icon": "triangle-alert", "cls": "err"} if note
-                  else self.status_line(state) if "status_line" in self.fields else None)
-        used, api_limit = self.budget.used, self.budget.monthly_limit
         return {
-            "status": status, "dim": dim, "cls": hero_cls,
-            "hero": {"pct": str(level) if level is not None else "–",
-                     "range": self.number(convert_km(state.range_km, self.unit)) if state.range_km is not None else None,
-                     "unit": unit_label(self.unit), "rate": rate},
-            "led": {"fill": level or 0, "limit": limit,
-                    "label": t("limit", "Limit {n} %", n=limit) if limit else None},
-            "low_message": t("low_battery", "Low battery") if low else None,
+            "status": self._status(state, note), "dim": dim, "cls": _hero_class(dim, charging, low),
+            "hero": self._hero(state, charging), "led": self._led(state),
+            "low_message": self.t("low_battery", "Low battery") if low else None,
             "chips": self.chips(state), "stats": self.stats(state), "insurance": self.insurance(state, dim),
-            "side_stats": self.side_stats(state), "tires": self.tires(state),
-            "footer": {"updated": t("updated", "Last updated {time}", time=self.clock_text(state.updated_at))
-                       if state.updated_at else None,
-                       "api": t("api_used", "API {used}/{limit}", used=self.number(used), limit=self.number(api_limit))
-                       if self.show_api else None,
-                       "api_error": self.show_api and self.budget.exhausted},
+            "side_stats": self.side_stats(state), "tires": self.tires(state), "footer": self._footer(state),
         }
 
+    def _status(self, state: VehicleState, note: str | None) -> dict | None:
+        if note:
+            return {"text": note, "icon": "triangle-alert", "cls": "err"}
+        return self.status_line(state) if "status_line" in self.fields else None
+
+    def _hero(self, state: VehicleState, charging: bool) -> dict:
+        level = state.battery_level
+        distance = self.number(convert_km(state.range_km, self.unit)) if state.range_km is not None else None
+        return {"pct": str(level) if level is not None else "–", "range": distance,
+                "unit": unit_label(self.unit), "rate": self._rate(state, charging)}
+
+    def _rate(self, state: VehicleState, charging: bool) -> str | None:
+        if "rate" in self.fields and charging and state.charge_rate_km_per_h is not None:
+            return format_rate(state.charge_rate_km_per_h, self.unit, self.language)
+        return None
+
+    def _led(self, state: VehicleState) -> dict:
+        limit = state.charge_limit if "charge_limit" in self.fields else None
+        return {"fill": state.battery_level or 0, "limit": limit,
+                "label": self.t("limit", "Limit {n} %", n=limit) if limit else None}
+
+    def _footer(self, state: VehicleState) -> dict:
+        updated = (self.t("updated", "Last updated {time}", time=self.clock_text(state.updated_at))
+                   if state.updated_at else None)
+        api = None
+        if self.show_api:
+            api = self.t("api_used", "API {used}/{limit}", used=self.number(self.budget.used),
+                         limit=self.number(self.budget.monthly_limit))
+        return {"updated": updated, "api": api, "api_error": self.show_api and self.budget.exhausted}
+
     def status_line(self, state: VehicleState) -> dict:
-        t, show = self.t, self.fields
-        lock = None
-        if "locked" in show and state.locked is not None:
-            lock = t("locked", "Locked") if state.locked else t("unlocked", "Unlocked")
+        t = self.t
         if state.activity == Activity.CHARGING:
-            parts = [t("charging", "Charging")]
-            if state.charging_power_kw is not None:
-                parts.append(f"{self.number(state.charging_power_kw, 1)} kW")
-            if state.minutes_to_full is not None:
-                parts.append(t("full_at", "full {time}", time=self.clock_text(
-                    self.clock() + timedelta(minutes=state.minutes_to_full))))
-            return {"text": " · ".join(parts), "icon": "zap", "cls": "is-charging"}
+            return {"text": self._charging_text(state), "icon": "zap", "cls": "is-charging"}
         if state.activity == Activity.DRIVING:
             return {"text": t("driving", "Driving"), "icon": None, "cls": "driving"}
         if state.activity == Activity.ASLEEP:
-            text = (t("asleep_since", "Asleep since {time}", time=self.clock_text(state.asleep_since))
-                    if state.asleep_since else t("asleep", "Asleep"))
-            return {"text": text, "icon": "moon", "cls": "asleep"}
+            return {"text": self._asleep_text(state), "icon": "moon", "cls": "asleep"}
         if state.activity == Activity.PARKED:
-            return {"text": " · ".join([t("parked", "Parked"), *([lock] if lock else [])]), "icon": None, "cls": ""}
+            return {"text": " · ".join([t("parked", "Parked"), *self._lock_text(state)]), "icon": None, "cls": ""}
         return {"text": t("no_data", "Waiting for the car's data"), "icon": None, "cls": "asleep"}
 
+    def _lock_text(self, state: VehicleState) -> list[str]:
+        """The lock state as one status word, or nothing when it is hidden or unknown."""
+        if "locked" not in self.fields or state.locked is None:
+            return []
+        return [self.t("locked", "Locked") if state.locked else self.t("unlocked", "Unlocked")]
+
+    def _charging_text(self, state: VehicleState) -> str:
+        parts = [self.t("charging", "Charging")]
+        if state.charging_power_kw is not None:
+            parts.append(f"{self.number(state.charging_power_kw, 1)} kW")
+        if state.minutes_to_full is not None:
+            parts.append(self.t("full_at", "full {time}", time=self._full_time(state)))
+        return " · ".join(parts)
+
+    def _asleep_text(self, state: VehicleState) -> str:
+        if state.asleep_since:
+            return self.t("asleep_since", "Asleep since {time}", time=self.clock_text(state.asleep_since))
+        return self.t("asleep", "Asleep")
+
+    def _full_time(self, state: VehicleState) -> str:
+        return self.clock_text(self.clock() + timedelta(minutes=state.minutes_to_full))
+
     def chips(self, state: VehicleState) -> list[dict]:
-        t, show = self.t, self.fields
-        chips = []
-        if "locked" in show and state.locked is not None:
-            chips.append({"icon": "lock" if state.locked else "lock-open",
-                          "text": t("locked", "Locked") if state.locked else t("unlocked", "Unlocked"), "cls": ""})
-        if "sentry" in show and state.sentry_on is not None:
-            chips.append({"icon": "eye", "text": t("sentry_on", "Sentry on") if state.sentry_on
-                          else t("sentry_off", "Sentry off"), "cls": "" if state.sentry_on else "off"})
-        if "climate" in show and state.climate_on is not None:
-            chips.append({"icon": "fan", "text": t("climate_on", "Climate on") if state.climate_on
-                          else t("climate_off", "Climate off"), "cls": "" if state.climate_on else "off"})
-        if "open_parts" in show and state.open_parts:
-            parts = ", ".join(t(f"part_{p}", p) for p in state.open_parts if p in OPEN_PARTS)
-            chips.append({"icon": "triangle-alert", "text": t("open_parts", "Open: {parts}", parts=parts),
-                          "cls": "warn"})
-        return chips
+        chips = (self._lock_chip(state), self._toggle_chip("sentry", state.sentry_on, "eye", "Sentry"),
+                 self._toggle_chip("climate", state.climate_on, "fan", "Climate"), self._open_chip(state))
+        return [chip for chip in chips if chip]
+
+    def _lock_chip(self, state: VehicleState) -> dict | None:
+        if "locked" not in self.fields or state.locked is None:
+            return None
+        return {"icon": "lock" if state.locked else "lock-open",
+                "text": self.t("locked", "Locked") if state.locked else self.t("unlocked", "Unlocked"), "cls": ""}
+
+    def _toggle_chip(self, field: str, on: bool | None, icon: str, word: str) -> dict | None:
+        """An on/off chip ("Sentry on" / "Sentry off"); the off one is drawn muted."""
+        if field not in self.fields or on is None:
+            return None
+        text = self.t(f"{field}_on", f"{word} on") if on else self.t(f"{field}_off", f"{word} off")
+        return {"icon": icon, "text": text, "cls": "" if on else "off"}
+
+    def _open_chip(self, state: VehicleState) -> dict | None:
+        if "open_parts" not in self.fields or not state.open_parts:
+            return None
+        parts = ", ".join(self.t(f"part_{p}", p) for p in state.open_parts if p in OPEN_PARTS)
+        return {"icon": "triangle-alert", "text": self.t("open_parts", "Open: {parts}", parts=parts), "cls": "warn"}
 
     def stats(self, state: VehicleState) -> list[dict]:
         t, show = self.t, self.fields
@@ -138,8 +174,7 @@ class CardBuilder:
         if "power" in show and state.charging_power_kw is not None:
             stats.append((t("label_power", "Power"), f"{self.number(state.charging_power_kw, 1)} kW"))
         if "time_to_full" in show and state.minutes_to_full is not None:
-            stats.append((t("label_full", "Full"), self.clock_text(
-                self.clock() + timedelta(minutes=state.minutes_to_full))))
+            stats.append((t("label_full", "Full"), self._full_time(state)))
         if "inside_temp" in show and state.inside_temp_c is not None:
             stats.append((t("label_inside", "Inside"), self.temperature(state.inside_temp_c)))
         if "outside_temp" in show and state.outside_temp_c is not None:

@@ -6,10 +6,11 @@ the anniversary (insurance.json in data_dir). If the owner edits the settings, t
 remembered values are thrown away.
 """
 
-import json
 import os
 from dataclasses import dataclass
 from datetime import date
+
+from . import jsonfile
 
 AHEAD_MARGIN = 0.10  # used share may exceed the elapsed share by this much before the card warns
 STORE_FILE = "insurance.json"
@@ -51,23 +52,10 @@ class InsuranceStore:
         self.path = os.path.join(data_dir, STORE_FILE) if data_dir else None
 
     def load(self) -> dict:
-        if not self.path:
-            return {}
-        try:
-            with open(self.path, encoding="utf-8") as file:
-                data = json.load(file)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
+        return jsonfile.load(self.path)
 
     def save(self, data: dict) -> None:
-        if not self.path:
-            return
-        try:
-            with open(self.path, "w", encoding="utf-8") as file:
-                json.dump(data, file)
-        except OSError:
-            pass  # the card still works this time; it just can't remember
+        jsonfile.save(self.path, data)  # on failure the card still works this time; it just can't remember
 
 
 def insurance_status(start: date | None, odometer_at_start: float | None, allowed_km: float | None,

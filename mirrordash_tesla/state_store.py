@@ -1,11 +1,11 @@
 """The last known car state (and when the Fleet source may ask again) in data_dir/state.json, so a restart
 shows last known values. Written whole or not at all."""
 
-import json
 import os
 from dataclasses import asdict
 from datetime import datetime
 
+from . import jsonfile
 from .vehicle import Activity, Tires, VehicleState
 
 STORE_FILE = "state.json"
@@ -49,23 +49,14 @@ class StateStore:
 
     def load(self) -> tuple[VehicleState | None, datetime | None]:
         """(state, next_poll_at), each None when not saved or the file is broken."""
-        if not self.path:
-            return None, None
+        data = jsonfile.load(self.path)
         try:
-            with open(self.path, encoding="utf-8") as file:
-                data = json.load(file)
             return from_dict(data["state"]), _dt(data.get("next_poll_at"))
-        except (OSError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             return None, None
 
     def save(self, state: VehicleState | None, next_poll_at: datetime | None) -> None:
-        if not self.path or state is None:
+        if state is None:
             return
-        tmp = self.path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as file:
-                json.dump({"state": to_dict(state),
-                           "next_poll_at": next_poll_at.isoformat() if next_poll_at else None}, file)
-            os.replace(tmp, self.path)
-        except OSError:
-            pass  # the card still works this time; it just can't remember
+        jsonfile.save(self.path, {"state": to_dict(state),
+                                  "next_poll_at": next_poll_at.isoformat() if next_poll_at else None})

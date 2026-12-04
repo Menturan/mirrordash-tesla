@@ -105,12 +105,28 @@ Tesla charges for Fleet API use. Check [Tesla's Fleet API pricing](https://devel
 
 What the module does to keep it in check:
 
-- Every answer below status 500 counts as billed, also an answer from a sleeping car. The module counts them itself.
-- It **never wakes the car**. It asks the cheap *is it online* question first and asks for the full data only when the car is awake.
-- It polls more often while driving and charging, less when parked, rarely when asleep, and slows down when the month runs ahead of **Requests per month** (default 4500).
+- It **never wakes the car**. It checks the vehicle list (*is it online?*) first and asks for the full data (`vehicle_data`) only when the car is awake.
+- It **lets the car fall asleep**. A Tesla sleeps only after about 15 minutes without a `vehicle_data` call, so after a read that finds the car parked the module makes no data call for 21 minutes and only checks the list.
+- Only `vehicle_data` is counted, also a 408 answer from a car that just fell asleep. The vehicle list is not counted: Home Assistant, TeslaMate and others treat it as free, though Tesla's pricing page does not say so explicitly.
+- It reads every 3 minutes while driving and every 10 minutes while charging. A sleeping car is checked with the list every 10 minutes, and read at once when it wakes.
+- It keeps to **Requests per month** (default 4500). Whenever the month's spending runs ahead of an even pace, it spreads what is left over the rest of the month, so the budget cannot run out early.
 - It does nothing while the mirror's screen is off.
 - When the budget is used up, the card keeps the last known values and says so until the next month.
 - The card's footer shows `API used/limit`.
+
+A car that drives twice and charges once a day uses about 30 data calls a day, around 900 a month. Each Tesla card on the mirror has its own budget and asks Tesla on its own, so two cards for the same car cost twice as much.
+
+```mermaid
+flowchart TD
+    poll[Poll due] --> list[Vehicle list: free]
+    list -->|asleep or offline| wait[Check the list again in 10 min]
+    list -->|online| due{Just woke, or next read due?}
+    due -->|no| wait
+    due -->|yes| read["vehicle_data: counted"]
+    read -->|driving| d[Next read in 3 min]
+    read -->|charging| c[Next read in 10 min]
+    read -->|parked| p[No read for 21 min: the car can sleep]
+```
 
 Lower the budget if you want a tighter cap.
 

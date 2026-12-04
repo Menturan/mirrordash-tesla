@@ -73,3 +73,13 @@ def test_feb_29_start(tmp_path):
     assert s.period_start == date(2025, 2, 28)
     s = status(tmp_path, start=leap, at_start=0, odometer=5000, today=date(2025, 2, 27))
     assert s.period_start == leap and s.period_end == date(2025, 2, 28)
+
+
+def test_store_survives_a_broken_file_and_writes_whole_files(tmp_path):
+    store = InsuranceStore(str(tmp_path))
+    (tmp_path / "insurance.json").write_text("{broken", encoding="utf-8")
+    assert store.load() == {}
+    store.save({"a": 1})
+    assert store.load() == {"a": 1}
+    assert not (tmp_path / "insurance.json.tmp").exists()
+    assert InsuranceStore(None).load() == {}

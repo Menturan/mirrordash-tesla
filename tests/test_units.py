@@ -1,6 +1,12 @@
 import pytest
 
-from mirrordash_tesla.units import convert_km, format_distance, format_rate, resolve_unit, unit_label
+from mirrordash_tesla.units import (
+    convert_km,
+    format_distance,
+    format_rate,
+    resolve_unit,
+    unit_label,
+)
 
 NNBSP = " "
 

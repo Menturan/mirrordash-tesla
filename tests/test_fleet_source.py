@@ -1,4 +1,3 @@
-from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -139,7 +138,7 @@ async def test_list_vehicles_and_unauthorized():
     assert f.call_args.args[0] == f"{AUD}/api/1/vehicles"
     assert await src.list_vehicles() is None and src.problem == "login_needed"
     src.on_unauthorized.assert_called_once()
-    assert counter.call_count == 2
+    counter.assert_not_called()  # the list is free
 
 
 @pytest.mark.asyncio
@@ -149,3 +148,23 @@ async def test_no_token_means_no_request():
     assert await src.list_vehicles() is None and src.problem == "login_needed"
     assert (await src.read(CAR, None)) == VehicleState() and src.problem == "login_needed"
     f.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_vehicle_list_is_free_and_vehicle_data_is_counted():
+    src, _, counter = make(Answer({"response": [CAR]}), Answer(DATA))
+    await src.list_vehicles()
+    counter.assert_not_called()  # the list is believed to be free
+    await src.read(CAR, None)
+    counter.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_408_from_vehicle_data_is_counted_but_offline_and_5xx_are_not():
+    src, _, counter = make(Answer(None, "http 408"))
+    await src.read(CAR, None)
+    counter.assert_called_once()
+    src, _, counter = make(Answer(None, "offline"), Answer(None, "http 503"))
+    await src.read(CAR, None)
+    await src.read(CAR, None)
+    counter.assert_not_called()

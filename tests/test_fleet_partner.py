@@ -53,3 +53,9 @@ async def test_partner_token_failure_reported(tmp_path):
     p, f = make(tmp_path, Answer(None, "http 400"))
     assert "partner token" in await p.ensure("mirror.example.org")
     assert f.await_count == 1
+
+
+def test_a_broken_partner_file_counts_as_not_registered(tmp_path):
+    (tmp_path / "partner.json").write_text("{broken")
+    p, _ = make(tmp_path)
+    assert p.registered("mirror.example.org") is False

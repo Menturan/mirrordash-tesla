@@ -108,8 +108,8 @@
       "default": 4500,
       "minimum": 1,
       "title": "Requests per month",
-      "description": "Every Fleet API call is billed. The module paces itself to last the month.",
-      "help": "Tesla's monthly $10 discount covers roughly this many requests. Driving and charging are polled more often than a parked or sleeping car, and the card shows the last known values once the budget is used up.",
+      "description": "Billed vehicle data calls per month. The module paces itself to last the month.",
+      "help": "Tesla's monthly $10 discount covers roughly this many requests. A parked car is left alone so it can sleep, driving and charging are read more often, and the card shows the last known values once the budget is used up.",
       "group": "Tesla Fleet API",
       "show_if": {
         "source": [

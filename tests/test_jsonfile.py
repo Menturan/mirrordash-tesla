@@ -1,0 +1,50 @@
+import json
+import os
+import stat
+
+from mirrordash_tesla import jsonfile
+
+
+def test_save_then_load_round_trips(tmp_path):
+    path = str(tmp_path / "a.json")
+    assert jsonfile.save(path, {"x": 1}) is True
+    assert jsonfile.load(path) == {"x": 1}
+    assert not os.path.exists(path + ".tmp")
+
+
+def test_load_gives_empty_dict_for_missing_broken_or_non_object(tmp_path):
+    assert jsonfile.load(str(tmp_path / "missing.json")) == {}
+    assert jsonfile.load(None) == {}
+    broken = tmp_path / "broken.json"
+    broken.write_text("{nope", encoding="utf-8")
+    assert jsonfile.load(str(broken)) == {}
+    listing = tmp_path / "list.json"
+    listing.write_text("[1, 2]", encoding="utf-8")
+    assert jsonfile.load(str(listing)) == {}
+
+
+def test_save_without_a_path_does_nothing(tmp_path):
+    assert jsonfile.save(None, {"x": 1}) is False
+
+
+def test_private_file_is_readable_by_the_owner_only(tmp_path):
+    path = tmp_path / "secret.json"
+    assert jsonfile.save(str(path), {"t": 1}, private=True) is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_failed_write_leaves_the_old_file_intact(tmp_path, monkeypatch):
+    path = str(tmp_path / "a.json")
+    jsonfile.save(path, {"old": True})
+
+    def broken_dump(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(json, "dump", broken_dump)
+    assert jsonfile.save(path, {"new": True}) is False
+    monkeypatch.undo()
+    assert jsonfile.load(path) == {"old": True}
+
+
+def test_unwritable_folder_returns_false(tmp_path):
+    assert jsonfile.save(str(tmp_path / "no-such-dir" / "a.json"), {}) is False

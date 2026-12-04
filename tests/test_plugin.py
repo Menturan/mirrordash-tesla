@@ -2,7 +2,6 @@
 12:30 in Stockholm: mid-month, mid-day); nothing here depends on the real time."""
 
 import json
-from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -10,9 +9,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from mirrordash_tesla import plugin
-from mirrordash_tesla.plugin import TeslaModule
-from mirrordash_tesla.vehicle_logic import merge_asleep, pick_vehicle
 from mirrordash_tesla.vehicle import Activity, Tires, VehicleState
+from mirrordash_tesla.vehicle_logic import merge_asleep, pick_vehicle
 
 from .fleet_helpers import NOW, Answer
 from .tesla_fakes import DOMAIN, FakeTesla, make_module, subdir
@@ -102,19 +100,63 @@ async def test_pasting_the_code_in_the_settings_logs_in(tmp_path):
 
 # ── Polling, pacing and the budget ──
 @pytest.mark.asyncio
-async def test_polling_is_paced_and_every_billable_request_counts(tmp_path):
+async def test_polling_is_paced_and_only_vehicle_data_counts(tmp_path):
     module = make_module(tmp_path)
     shown = await module.render()
     assert shown["kind"] == "data" and shown["card"]["hero"]["pct"] == "68"
     assert len(module.tesla.fleet_calls()) == 2  # the list and vehicle_data
+    assert module.budget.used == 1  # the list is free
+    await module.render()
+    module.the_clock.advance(599)  # a charging car is read every 600 s
+    await module.render()
+    assert len(module.tesla.fleet_calls()) == 2 and module.budget.used == 1
+    module.the_clock.advance(2)
+    await module.render()
+    assert len(module.tesla.fleet_calls()) == 4 and module.budget.used == 2
+
+
+@pytest.mark.asyncio
+async def test_a_parked_car_is_not_read_for_21_minutes_but_the_list_is_checked_every_10(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.data["response"]["charge_state"]["charging_state"] = "Stopped"
+    await module.render()
+    assert module.budget.used == 1
+    for _ in range(2):  # at 10 and 20 minutes: list only
+        module.the_clock.advance(601)
+        await module.render()
+    assert len(module.tesla.fleet_calls()) == 4 and module.budget.used == 1
+    module.the_clock.advance(61 * 2)  # 22 minutes: the suspension is over and the car is still online
+    await module.render()
     assert module.budget.used == 2
+
+
+@pytest.mark.asyncio
+async def test_a_car_that_woke_is_read_at_once(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.data["response"]["charge_state"]["charging_state"] = "Stopped"
     await module.render()
-    module.the_clock.advance(60)  # a charging car is asked every 120 s
+    module.tesla.vehicles[0]["state"] = "asleep"
+    module.the_clock.advance(601)
     await module.render()
-    assert len(module.tesla.fleet_calls()) == 2 and module.budget.used == 2
-    module.the_clock.advance(61)
+    assert module.budget.used == 1
+    module.tesla.vehicles[0]["state"] = "online"
+    module.the_clock.advance(601)  # the read is not due for 21 minutes, but the car just woke
     await module.render()
-    assert len(module.tesla.fleet_calls()) == 4 and module.budget.used == 4
+    assert module.budget.used == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_list_is_tried_again_after_10_minutes(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/api/1/vehicles"] = "offline"
+    module = make_module(tmp_path, tesla)
+    await module.render()
+    module.the_clock.advance(599)
+    await module.render()
+    assert len(tesla.fleet_calls()) == 1
+    module.the_clock.advance(2)
+    await module.render()
+    assert len(tesla.fleet_calls()) == 2
 
 
 @pytest.mark.asyncio
@@ -122,12 +164,12 @@ async def test_a_sleeping_car_is_never_asked_for_data_and_keeps_its_last_values(
     module = make_module(tmp_path)
     await module.render()
     module.tesla.vehicles[0]["state"] = "asleep"
-    module.the_clock.advance(121)
+    module.the_clock.advance(601)
     before = len(module.tesla.calls)
     shown = await module.render()
     assert module.tesla.calls[before:] and not any(url.endswith("/vehicle_data") for url, _ in module.tesla.calls[before:])
     card = shown["card"]
-    assert card["status"]["text"] == "Asleep since 12:32" and card["dim"]
+    assert card["status"]["text"] == "Asleep since 12:40" and card["dim"]
     assert card["hero"]["pct"] == "68" and card["tires"]["pressures"] == ["2,9", "2,9", "2,4", "2,9"]
     assert card["stats"] == [] or all(s["label"] != "Power" for s in card["stats"])  # charging figures are not kept
 
@@ -146,7 +188,7 @@ def test_merge_keeps_the_previous_value_for_what_a_sleeping_car_leaves_out():
 
 @pytest.mark.asyncio
 async def test_a_used_up_budget_shows_the_last_values_and_calls_nothing(tmp_path):
-    module = make_module(tmp_path, monthly_requests=2)
+    module = make_module(tmp_path, monthly_requests=1)
     await module.render()
     assert module.budget.exhausted
     calls = len(module.tesla.calls)
@@ -158,7 +200,7 @@ async def test_a_used_up_budget_shows_the_last_values_and_calls_nothing(tmp_path
                               "icon": "triangle-alert", "cls": "err"}
     assert card["hero"]["pct"] == "68" and card["dim"] and card["footer"]["api_error"]
     assert card["hero"]["rate"] is None and all(s["label"] not in ("Power", "Full") for s in card["stats"])
-    assert card["footer"]["api"] == "API 2/2"
+    assert card["footer"]["api"] == "API 1/1"
 
 
 @pytest.mark.asyncio
@@ -175,7 +217,7 @@ async def test_one_401_while_logged_in_is_not_a_login_card(tmp_path):
     module = make_module(tmp_path)
     await module.render()
     module.tesla.errors["/api/1/vehicles"] = "rejected"
-    module.the_clock.advance(121)
+    module.the_clock.advance(601)
     shown = await module.render()
     assert module.auth.logged_in
     assert shown["kind"] == "data" and shown["card"]["status"]["text"].startswith("Can't reach Tesla")
@@ -255,7 +297,7 @@ async def test_the_charging_card_in_swedish_formats(tmp_path):
                              {"label": "Inside", "value": "21 °"}, {"label": "Outside", "value": "4 °"}]
     assert card["tires"]["low"] == [False, False, True, False]
     assert [s["label"] for s in card["side_stats"]] == ["Odometer"]  # software is off by default
-    assert card["footer"] == {"updated": "Last updated 12:30", "api": "API 2/4\u202f500",
+    assert card["footer"] == {"updated": "Last updated 12:30", "api": "API 1/4\u202f500",
                               "api_error": False}
 
 
@@ -264,7 +306,7 @@ async def test_the_time_of_full_charge_follows_the_12_hour_setting(tmp_path):
     module = make_module(tmp_path, globals={"language": "en", "timezone": "Europe/Stockholm", "time_format": "12h"})
     card = (await module.render())["card"]
     assert card["status"]["text"].endswith("full 2:40 PM")
-    assert card["footer"]["updated"] == "Last updated 12:30 PM" and card["footer"]["api"] == "API 2/4,500"
+    assert card["footer"]["updated"] == "Last updated 12:30 PM" and card["footer"]["api"] == "API 1/4,500"
 
 
 @pytest.mark.asyncio
@@ -476,7 +518,7 @@ async def test_the_real_template_draws_login_message_and_stale_cards(draw, tmp_p
     assert "Logga in" in html and "<svg" in html and "/api/modules/tesla/login" in html and "<script" not in html
     html = await draw(client_id="", logged_in=False).render()
     assert "klient-ID" in html and "module-message" in html
-    module = draw(monthly_requests=2)
+    module = draw(monthly_requests=1)
     await module.render()
     module.the_clock.advance(3600)
     html = await module.render()

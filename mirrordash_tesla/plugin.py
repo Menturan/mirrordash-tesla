@@ -2,7 +2,7 @@ import asyncio
 import logging
 import tempfile
 from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter  # on the mirror already: not in pyproject's dependencies
 from fastapi.responses import RedirectResponse
@@ -12,6 +12,13 @@ from .card import CardBuilder
 from .fields import DEFAULTS
 from .fleet.auth import AUDIENCE_EU, AUDIENCE_NA, TeslaAuth, now_utc
 from .fleet.partner import PartnerRegistration
+from .fleet.poller import (
+    Plan,
+    plan_after_read,
+    plan_retry,
+    plan_without_read,
+    should_read,
+)
 from .fleet.source import TeslaSource
 from .hass.source import fetch_state
 from .insurance import InsuranceStore
@@ -24,7 +31,6 @@ from .vehicle_logic import merge_asleep, pick_vehicle
 
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
-PROBLEM_RETRY = Activity.PARKED  # after a failed poll: wait as long as for a parked car (pacing-aware)
 PARTNER_RETRY_SECONDS = 600  # a failed partner registration is tried again this often, not at every render
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
 
@@ -49,7 +55,7 @@ class TeslaModule:
         self.fahrenheit = globals_.get("temperature_unit") == "F"
         try:
             self.tz = ZoneInfo(globals_.get("timezone", "UTC"))
-        except Exception:  # unknown zone name
+        except (ZoneInfoNotFoundError, ValueError):  # unknown zone name
             self.tz = ZoneInfo("UTC")
 
         # ── What to show ──
@@ -65,6 +71,9 @@ class TeslaModule:
         self.store = StateStore(data_dir)
         self.insurance_store = InsuranceStore(data_dir)
         self.state, self.next_poll_at = self.store.load()  # last known values survive a restart
+        self.next_read_at: datetime | None = None  # in memory only: after a restart one extra read is fine
+        self.was_asleep = False  # the last list said asleep/offline (or vehicle_data gave 408)
+        self.has_read = False  # a vehicle_data read succeeded since this process started
         self.problem: str | None = None  # of the last poll: a source.problem, "vehicle_missing" or "no_vehicle"
         self.partner_problem: str | None = None
         self.partner_retry_at: datetime | None = None
@@ -79,7 +88,7 @@ class TeslaModule:
         self.budget = Budget(data_dir, config.get("monthly_requests", 4500), lambda: self.clock(),
                              globals_.get("timezone", "UTC"))
         audience = AUDIENCE_NA if config.get("region", "eu") == "na" else AUDIENCE_EU
-        fetch = lambda *args, **kwargs: self.fetch_json(*args, **kwargs)  # noqa: E731
+        fetch = lambda *args, **kwargs: self.fetch_json(*args, **kwargs)
         self.auth = TeslaAuth(data_dir, self.client_id, self.client_secret, f"https://{self.domain}/callback",
                               fetch, audience, lambda: self.clock())
         self.partner = PartnerRegistration(data_dir, self.auth, fetch, lambda: self.clock())
@@ -153,18 +162,9 @@ class TeslaModule:
         return await self.render_fleet()
 
     async def render_fleet(self) -> str:
-        if not self.preview and not (self.client_id and self.client_secret and self.domain):
-            return self.message(self.t("setup_fleet", "Set up Tesla in the module's settings: client ID, client "
-                                       "secret and domain."), "settings")
-        if self.pasted and not self.preview:
-            await self.auth.use_pasted(self.pasted)  # a code already used makes no call
-        if not self.auth.logged_in:
-            return self.login_card()
-        if not self.preview and not await self.ensure_partner():
-            return self.message(self.partner_problem or "", "triangle-alert")
-        if self.budget.exhausted:
-            note = self.t("budget_exhausted", "Monthly budget used up – showing the last known values")
-            return self.data_card(note) if self.state else self.message(note, "triangle-alert")
+        blocked = await self.fleet_blocker()
+        if blocked is not None:
+            return blocked
         await self.poll_if_due()
         if not self.auth.logged_in:  # Tesla refused the refresh token: a new login is the only way on
             return self.login_card()
@@ -172,6 +172,31 @@ class TeslaModule:
         if self.state is None:
             return self.message(note or self.t("no_data", "Waiting for the car's data"), "cloud-off")
         return self.data_card(note)
+
+    async def fleet_blocker(self) -> str | None:
+        """The card to show instead of polling (setup, login, partner or budget), or None when we may poll."""
+        blocked = await self.setup_blocker()
+        if blocked is not None:
+            return blocked
+        if self.budget.exhausted:
+            note = self.t("budget_exhausted", "Monthly budget used up – showing the last known values")
+            return self.data_card(note) if self.state else self.message(note, "triangle-alert")
+        return None
+
+    async def setup_blocker(self) -> str | None:
+        if not self.preview and not (self.client_id and self.client_secret and self.domain):
+            return self.message(self.t("setup_fleet", "Set up Tesla in the module's settings: client ID, client "
+                                       "secret and domain."), "settings")
+        if self.pasted and not self.preview:
+            await self.auth.use_pasted(self.pasted)  # a code already used makes no call
+        if not self.auth.logged_in:
+            return self.login_card()
+        return await self.partner_blocker()
+
+    async def partner_blocker(self) -> str | None:
+        if not self.preview and not await self.ensure_partner():
+            return self.message(self.partner_problem or "", "triangle-alert")
+        return None
 
     def fleet_note(self) -> str | None:
         """What went wrong at the last poll, as a line for the card."""
@@ -185,26 +210,50 @@ class TeslaModule:
         return None
 
     async def poll_if_due(self) -> None:
-        """Asks Tesla only when the budget's pace says so; between polls the card is redrawn from the last state."""
+        """Runs the poll algorithm (fleet/poller.py) once next_poll_at has passed; between polls the card is
+        redrawn from the last state."""
         now = self.clock()
         if self.next_poll_at and now < self.next_poll_at:
             return
-        vehicles = await self.source.list_vehicles()
-        vehicle = pick_vehicle(vehicles, self.vehicle_wanted) if vehicles is not None else None
-        if vehicles is None:
-            self.problem = self.source.problem or "unavailable"
-        elif vehicle is None:
-            self.problem = "vehicle_missing" if self.vehicle_wanted.strip() else "no_vehicle"
-        else:
-            new = await self.source.read(vehicle, self.state)
-            self.problem = self.source.problem
-            self.state = merge_asleep(new, self.state)
-        activity = self.state.activity if self.state and not self.problem else PROBLEM_RETRY
-        wait = self.budget.next_interval(activity)
-        self.next_poll_at = now + timedelta(seconds=wait)
+        plan = await self.poll(now)
+        self.next_read_at = plan.next_read_at
+        self.next_poll_at = plan.next_poll_at
         if self.source.busy_until and self.source.busy_until > self.next_poll_at:
             self.next_poll_at = self.source.busy_until
         self.store.save(self.state, self.next_poll_at)
+
+    async def poll(self, now: datetime) -> Plan:
+        """List the cars (free), then read the picked one only when the poller says so."""
+        vehicle = await self.pick_listed_vehicle()
+        if vehicle is None:
+            return plan_retry(now, self.next_read_at)
+        online = vehicle.get("state") == "online"
+        if online and not should_read(now, was_asleep=self.was_asleep, has_read=self.has_read,
+                                      next_read_at=self.next_read_at):
+            self.was_asleep = False
+            return plan_without_read(now, self.next_read_at)
+        return await self.read_vehicle(now, vehicle)
+
+    async def pick_listed_vehicle(self) -> dict | None:
+        """The wanted car from the list, or None with self.problem saying why."""
+        vehicles = await self.source.list_vehicles()
+        if vehicles is None:
+            self.problem = self.source.problem or "unavailable"
+            return None
+        vehicle = pick_vehicle(vehicles, self.vehicle_wanted)
+        self.problem = None if vehicle else ("vehicle_missing" if self.vehicle_wanted.strip() else "no_vehicle")
+        return vehicle
+
+    async def read_vehicle(self, now: datetime, vehicle: dict) -> Plan:
+        """vehicle_data when the car is online (the source makes no call for a sleeping one)."""
+        new = await self.source.read(vehicle, self.state)
+        self.problem = self.source.problem
+        self.state = merge_asleep(new, self.state)
+        self.was_asleep = new.activity == Activity.ASLEEP
+        if self.problem or self.was_asleep:
+            return plan_retry(now, self.next_read_at)
+        self.has_read = True
+        return plan_after_read(now, new.activity, self.budget.spacing)
 
     async def render_hass(self) -> str:
         url, token, prefix = ((self.hass_url or "http://homeassistant.local:8123", "preview", PREVIEW_PREFIX)

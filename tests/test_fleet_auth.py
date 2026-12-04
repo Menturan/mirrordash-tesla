@@ -135,11 +135,21 @@ async def test_partner_token_request(tmp_path):
 
 @pytest.mark.asyncio
 async def test_a_pasted_code_is_tried_again_when_tesla_was_unreachable(tmp_path):
-    from mirrordash_tesla.fleet.auth import TeslaAuth, UNAVAILABLE
     from unittest.mock import AsyncMock
+
+    from mirrordash_tesla.fleet.auth import UNAVAILABLE, TeslaAuth
     from tests.fleet_helpers import Answer, Clock
     fetch = AsyncMock(side_effect=[Answer(None, "offline"),
                                    Answer({"access_token": "a", "refresh_token": "r", "expires_in": 3600})])
     auth = TeslaAuth(str(tmp_path), "id", "secret", "https://example.github.io/callback", fetch, clock=Clock())
     assert await auth.use_pasted("code123") == UNAVAILABLE
     assert await auth.use_pasted("code123") is None and auth.logged_in
+
+
+def test_a_broken_token_file_means_logged_out_and_saving_leaves_no_temp_file(tmp_path):
+    (tmp_path / "token.json").write_text("{broken")
+    a = make(tmp_path, fetch())
+    assert not a.logged_in
+    a.start_login("http://m/cb")
+    assert "nonce" in saved(tmp_path) and not (tmp_path / "token.json.tmp").exists()
+    assert stat.S_IMODE(os.stat(tmp_path / "token.json").st_mode) == 0o600

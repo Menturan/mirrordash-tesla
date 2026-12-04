@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -54,7 +54,7 @@ def test_parked_car_maps_everything():
     assert (state.inside_temp_c, state.outside_temp_c) == (21.5, 14)
     assert state.software_version == "2025.44.1"
     assert state.open_parts == ()
-    assert state.updated_at == datetime(2026, 6, 10, 8, 20, tzinfo=timezone.utc)
+    assert state.updated_at == datetime(2026, 6, 10, 8, 20, tzinfo=UTC)
     assert state.asleep_since is None
 
 
@@ -62,7 +62,7 @@ def test_updated_at_is_the_latest_of_the_used_entities():
     newer = ent(f"sensor.{P}_battery_level", "76", "%", updated="2026-06-10T08:29:30+00:00")
     other_car = ent("sensor.other_battery_level", "10", "%", updated="2026-06-10T09:59:00+00:00")
     state, _ = read(car(**{"sensor.battery_level": newer}) + [other_car])
-    assert state.updated_at == datetime(2026, 6, 10, 8, 29, 30, tzinfo=timezone.utc)
+    assert state.updated_at == datetime(2026, 6, 10, 8, 29, 30, tzinfo=UTC)
 
 
 def test_imperial_units_are_converted_to_metric():

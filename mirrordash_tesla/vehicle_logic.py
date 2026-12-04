@@ -19,7 +19,8 @@ def merge_asleep(new: VehicleState, previous: VehicleState | None) -> VehicleSta
               and f.name not in ("tires", "asleep_since", "open_parts", *CHARGING_FIGURES)}
     tires = Tires(*(n if n is not None else p for n, p in zip(
         (new.tires.front_left, new.tires.front_right, new.tires.rear_left, new.tires.rear_right),
-        (previous.tires.front_left, previous.tires.front_right, previous.tires.rear_left, previous.tires.rear_right))))
+        (previous.tires.front_left, previous.tires.front_right, previous.tires.rear_left, previous.tires.rear_right),
+        strict=True)))
     return replace(new, **values, tires=tires, open_parts=new.open_parts or previous.open_parts,
                    charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
 

@@ -1,10 +1,9 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from mirrordash_tesla.budget import BASE_INTERVALS, Budget
-from mirrordash_tesla.vehicle import Activity
+from mirrordash_tesla.budget import Budget
 
 STHLM = ZoneInfo("Europe/Stockholm")
 # Fixed default moment: 2026-06-10 10:30 in Stockholm (a third of the way into a 30-day month).
@@ -59,25 +58,39 @@ def test_month_changes_in_the_mirrors_time_zone(tmp_path):
     assert utc.used == 0  # June's 3 reset when July began
 
 
-def test_no_stretch_when_on_plan(tmp_path):
-    budget = make(tmp_path)  # a third of the month gone
+def test_spacing_is_the_base_when_on_or_behind_plan(tmp_path):
+    budget = make(tmp_path)  # 9.4375 of 30 days gone: the plan is about 315 of 1000
     budget.record(300)
-    assert budget.next_interval(Activity.PARKED) == BASE_INTERVALS[Activity.PARKED]
+    assert budget.spacing(180) == 180
+    budget.record(100)  # 400: ahead now
+    assert budget.spacing(180) > 180
 
 
-def test_stretches_when_ahead_of_plan(tmp_path):
+def test_spacing_paces_when_ahead_of_plan(tmp_path):
     budget = make(tmp_path)
-    budget.record(600)  # twice the plan
-    interval = budget.next_interval(Activity.DRIVING)
-    assert interval == pytest.approx(BASE_INTERVALS[Activity.DRIVING] * 600 / 1000 / (9.4375 / 30))
-    assert interval > BASE_INTERVALS[Activity.DRIVING]
+    budget.record(600)  # nearly twice the plan
+    left = (datetime(2026, 7, 1, tzinfo=STHLM) - datetime(2026, 6, 10, 10, 30, tzinfo=STHLM)).total_seconds()
+    assert budget.spacing(180) == pytest.approx(left / 400)
+    assert budget.spacing(180) > 180
 
 
-def test_stretch_is_capped(tmp_path):
-    early = Clock(datetime(2026, 6, 2, 10, 30, tzinfo=STHLM))
-    budget = make(tmp_path, limit=1000, clock=early)
-    budget.record(500)  # 16 times the plan
-    assert budget.next_interval(Activity.CHARGING) == BASE_INTERVALS[Activity.CHARGING] * 10
+def test_spacing_never_goes_below_the_base_even_when_ahead(tmp_path):
+    budget = make(tmp_path, limit=100000)  # plenty left: left / remaining is tiny
+    budget.record(60000)
+    assert budget.spacing(600) == 600
+
+
+def test_continuous_polling_cannot_exhaust_the_budget_before_the_month_ends(tmp_path):
+    clock = Clock(datetime(2026, 6, 1, 0, 0, tzinfo=STHLM))
+    budget = make(tmp_path, limit=500, clock=clock)
+    end = datetime(2026, 7, 1, tzinfo=STHLM)
+    reads = 0
+    while clock.now < end:
+        assert not budget.exhausted
+        budget.record()
+        reads += 1
+        clock.now = clock.now + timedelta(seconds=budget.spacing(60))  # a read every minute if allowed
+    assert 400 < reads <= 500  # it used (nearly) all of the budget, and never ran out before the month ended
 
 
 def test_exhausted_waits_until_next_month(tmp_path):
@@ -85,4 +98,13 @@ def test_exhausted_waits_until_next_month(tmp_path):
     budget.record(10)
     assert budget.exhausted
     expected = (datetime(2026, 7, 1, tzinfo=STHLM) - datetime(2026, 6, 10, 10, 30, tzinfo=STHLM)).total_seconds()
-    assert budget.next_interval(Activity.DRIVING) == expected
+    assert budget.spacing(180) == expected
+
+
+def test_exhausted_wait_is_in_real_seconds_across_a_dst_change(tmp_path):
+    clock = Clock(datetime(2026, 3, 28, 12, 0, tzinfo=STHLM))  # clocks go forward on 29 March
+    budget = make(tmp_path, limit=1, clock=clock)
+    budget.record()
+    utc = ZoneInfo("UTC")  # real seconds: 3 days 12 hours minus the hour that DST skips
+    assert budget.spacing(180) == (datetime(2026, 4, 1, tzinfo=STHLM).astimezone(utc) - clock.now.astimezone(utc)).total_seconds()
+    assert budget.spacing(180) == 3.5 * 86400 - 3600

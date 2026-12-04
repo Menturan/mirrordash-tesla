@@ -10,10 +10,15 @@ All clocks are callables returning an aware UTC datetime, so tests can fake time
 import base64
 import hmac
 import json
+import logging
 import os
 import secrets
 import urllib.parse
 from datetime import UTC, datetime, timedelta
+
+from .. import jsonfile
+
+logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
 AUTHORIZE_URL = "https://auth.tesla.com/oauth2/v3/authorize"
 TOKEN_URL = "https://fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token"
@@ -73,19 +78,13 @@ class TeslaAuth:
 
     # ── persistence ── data_dir is kept and backed up
     def _load(self) -> dict:
-        try:
-            with open(self.state_file, encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
+        return jsonfile.load(self.state_file)
 
     def _save(self) -> None:
         """Whole or not at all, and readable by the mirror's user only: it holds a long-lived secret."""
-        tmp = self.state_file + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self.state, f)
-        os.replace(tmp, self.state_file)
+        if not jsonfile.save(self.state_file, self.state, private=True):
+            # refresh tokens are single-use: if this one is lost, a restart needs a new login
+            logger.warning("Could not save the Tesla login to %s", self.state_file)
 
     @property
     def logged_in(self) -> bool:
