@@ -1,0 +1,149 @@
+# Setting up the Tesla module
+
+Two ways to get the car's values onto your mirror. Pick one.
+
+| Source | Pick it if | What you need |
+| :--- | :--- | :--- |
+| **Home Assistant** | You already run Home Assistant with its **Tesla Fleet** or **Teslemetry** integration. | HA's address, a long-lived access token, the car's entity prefix. Five minutes. |
+| **Tesla Fleet API** | You don't, or you want the mirror to talk to Tesla directly. | A free Tesla developer app, a public key on a web address you control, a one-time login. About 30 minutes. |
+
+```mermaid
+flowchart LR
+    subgraph A[Home Assistant]
+        car1[Car] --> ha[Tesla Fleet or Teslemetry integration] --> mirror1[Mirror module]
+    end
+    subgraph B[Fleet API]
+        car2[Car] --> tesla[Tesla Fleet API] --> mirror2[Mirror module]
+    end
+```
+
+## A. Home Assistant
+
+1. In Home Assistant, make sure the **Tesla Fleet** or **Teslemetry** integration is set up and shows your car.
+2. Create a token: your profile (bottom left in HA) → **Security** → **Long-lived access tokens** → **Create token**. Copy it.
+3. Find the car's entity prefix: open **Settings → Devices & services → Entities** and search for `battery level`. An entity id like `sensor.my_tesla_battery_level` has the prefix `my_tesla`.
+4. On the mirror's admin page, open **Modules → Tesla** and set **Data from** to *Home Assistant*, then fill in **Home Assistant address** (for example `http://homeassistant.local:8123`), **Access token** and **Entity prefix**. Save.
+
+If the prefix is wrong, the card says `No Tesla found with the prefix …` and suggests prefixes that exist.
+
+**To see "Driving":** Home Assistant ships the car's *Shift state* and *Speed* entities **disabled by default**. Open each in **Settings → Devices & services → Entities** (tick *Show disabled entities* in the filter), then **Settings → Enable**. Without them the card shows *Parked* while you drive. The names may look different between HA versions.
+
+That's all for Home Assistant; the rest of this guide is for the Fleet API.
+
+## B. Tesla Fleet API
+
+### 1. Pick a web address
+
+Tesla only accepts apps whose public key is served from a web address you control. This guide uses GitHub Pages (free): `https://<username>.github.io`. Any HTTPS domain works too, if you can put files at its root. Write `<domain>` below for the address without `https://`, for example `yourname.github.io`.
+
+### 2. Create a Tesla developer app
+
+1. Go to [developer.tesla.com](https://developer.tesla.com) and log in with your Tesla account. Accept the terms. Tesla's pages change now and then, so the wording below may look different.
+2. Create an application (**Request access** / **Create app** or similar). Fill in:
+   - **Name** and **purpose**: anything, for example *My mirror* and *Show my car's battery on my own mirror*.
+   - **Allowed origin**: `https://<domain>`
+   - **Allowed redirect URI**: `https://<domain>/callback`
+   - **Scopes**: *Vehicle information* (`vehicle_device_data`) and *offline access* (so the login lasts).
+3. Save, then note the **Client ID** and the **Client secret**.
+
+The module only reads data. Don't tick scopes for commands or charging.
+
+### 3. Make a key pair
+
+Tesla wants your app's public key. Make a pair with `openssl` (Linux, macOS, or Git Bash/WSL on Windows):
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem
+openssl ec -in private-key.pem -pubout -out public-key.pem
+```
+
+- `public-key.pem` is what you publish.
+- `private-key.pem` stays with you. **Never upload it.** The module only reads data and does not need it; keep it somewhere safe in case you later use the same app for other things.
+
+### 4. Host the public key
+
+With GitHub Pages (recommended):
+
+1. On GitHub, create a **public** repository named exactly `<username>.github.io`.
+2. Copy the contents of this module's [`pages-template/`](../pages-template) folder into it, including the hidden `.nojekyll` file and the `.well-known` folder.
+3. Replace `.well-known/appspecific/com.tesla.3p.public-key.pem` with your `public-key.pem` (keep the file name `com.tesla.3p.public-key.pem`).
+4. Commit and push. In the repository: **Settings → Pages**, set the source to *Deploy from a branch*, branch `main`, folder `/ (root)`. Wait a minute or two for it to publish.
+5. Check that `https://<username>.github.io/.well-known/appspecific/com.tesla.3p.public-key.pem` opens in your browser and shows `-----BEGIN PUBLIC KEY-----`.
+
+On any other HTTPS domain: put the same files at the root, so that the address from step 5 works there. The `.nojekyll` file is for GitHub only.
+
+`callback.html` is the page Tesla sends your phone to after login (`https://<domain>/callback`; GitHub Pages serves `callback.html` for `/callback`). It passes the browser on to your mirror, but only to addresses on a home network, never to an outside address.
+
+### 5. Module settings
+
+On the mirror's admin page, open **Modules → Tesla**, keep **Data from** at *Tesla Fleet API*, and fill in:
+
+| Setting | Value |
+| :--- | :--- |
+| Client ID / Client secret | From step 2. |
+| Domain | `<domain>`, e.g. `yourname.github.io`, without `https://`. |
+| Region | *Europe, Middle East and Africa* or *North America and Asia-Pacific*: the one your Tesla account belongs to. |
+| Car | Optional: the car's VIN or name. Blank means the first car on the account. |
+| Requests per month | Leave at 4500 (see Costs). |
+
+Save. The card now shows **Log in** with a QR code and an address.
+
+### 6. Log in (once)
+
+1. With a phone on the **home network**, scan the card's QR code (or type the address under *Or open*, `http://<the mirror's address>/api/modules/<instance>/login`).
+2. Log in to Tesla and accept.
+3. Tesla sends the phone to `https://<domain>/callback`, which forwards it to the mirror. The phone shows a short page that says the login worked.
+4. The module registers your app with Tesla once, by itself. If that fails the page and the card say so; check the public key address from step 4.5.
+
+**If the forwarding does not work** (a phone on mobile data, a private DNS, a browser that blocks the hop): the callback page shows the full address with a **Copy** button. Paste it into **Login address or code** in the module's settings and save. The module logs in from it and then ignores it, so you can leave it or clear it.
+
+The login is kept on the mirror and refreshes itself. If Tesla ever asks again (the card shows **Log in**), repeat this step.
+
+### 7. Costs
+
+Tesla charges for Fleet API use. Check [Tesla's Fleet API pricing](https://developer.tesla.com/docs/fleet-api) for the current prices and the discount for individuals; they change, so none are quoted here. Tesla has offered individuals a discount of about $10 a month; confirm it is still available.
+
+What the module does to keep it in check:
+
+- Every answer below status 500 counts as billed, also an answer from a sleeping car. The module counts them itself.
+- It **never wakes the car**. It asks the cheap *is it online* question first and asks for the full data only when the car is awake.
+- It polls more often while driving and charging, less when parked, rarely when asleep, and slows down when the month runs ahead of **Requests per month** (default 4500).
+- It does nothing while the mirror's screen is off.
+- When the budget is used up, the card keeps the last known values and says so until the next month.
+- The card's footer shows `API used/limit`.
+
+Lower the budget if you want a tighter cap.
+
+### 8. Insurance mileage countdown (optional)
+
+If your insurance limits the distance per year, set under **Insurance mileage**:
+
+- **Start date**: the first day of the insurance year, `YYYY-MM-DD`.
+- **Odometer at start**: the odometer on that day.
+- **Allowed distance per year**.
+
+The last two are in the unit you chose under **Distance unit** (or the mirror's, with *Same as the mirror*). The card then shows how much is left and warns when you drive faster than the allowance lasts. It rolls over to the next year by itself on the start date's anniversary, remembering the odometer then. Leave the start date or the allowed distance empty for no line. It works with both sources.
+
+## Troubleshooting
+
+| What you see | Likely cause and fix |
+| :--- | :--- |
+| Tesla's login page says *redirect URI mismatch* (or similar) | **Allowed redirect URI** in the Tesla app must be exactly `https://<domain>/callback`, and **Domain** in the module the same `<domain>`. |
+| `Tesla refused the registration` / the card says to check the public key | The key isn't reachable. Open `https://<domain>/.well-known/appspecific/com.tesla.3p.public-key.pem` in a browser. On GitHub Pages a missing `.nojekyll` file is the usual cause (it hides `.well-known`). Also check the file really holds your public key, not the placeholder. The module retries every ten minutes. |
+| `Could not get a partner token` | Wrong **Client ID**/**Client secret**, or the app isn't approved yet. |
+| The card says the car is **asleep** | Normal. The module does not wake it, so values are the last known ones until the car wakes by itself (or you open the Tesla app). |
+| *Monthly budget used up* | Raise **Requests per month** if your Tesla plan allows it, or wait for the next month. |
+| *Can't reach Tesla* | The mirror's internet or Tesla's servers. The card shows the last known values and retries. |
+| *No car named or with VIN …* | **Car** doesn't match; clear it to take the first car. |
+| Login shows an error on the callback page | Start again from the QR code; a login address works once. |
+| *No Tesla found with the prefix …* (Home Assistant) | The prefix is wrong; the card suggests ones that exist. |
+| *Home Assistant rejected the token* | Make a new long-lived token. |
+| Always *Parked*, never *Driving* (Home Assistant) | Enable the disabled *Shift state* and *Speed* entities (section A). |
+
+## Privacy and security
+
+- The login tokens stay on the mirror, in the module's data folder (`token.json`, readable only by the mirror's user). That folder is **included in the mirror's backups**, so protect backups like a password. The mirror's fetch cache holds Tesla's answers too.
+- The module does not ask for the car's location.
+- The **Client secret** is stored as a password setting.
+- Use the module only with your own account and car. The private key never leaves your computer.
+- The Home Assistant token is a password setting too and only goes to your Home Assistant.

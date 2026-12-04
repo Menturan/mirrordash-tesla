@@ -36,6 +36,7 @@ class TeslaModule:
         self.config = config
         self.name = "mirrordash_tesla"
         self.interval = config.get("interval", 30)
+        self.animate = config.get("charging_animation", True)  # the endless charging pulse; off saves the Pi work
         self.changed = asyncio.Event()  # set: render() again at once, not at the next interval
         self.clock = clock
         self.preview = config.get("preview", False)  # the admin page's preview: its sample answers, no login
@@ -243,4 +244,5 @@ class TeslaModule:
         return self.render_template("widget.html", kind="login", login=self.card.login(url, qr_svg(url)))
 
     def data_card(self, note: str | None = None) -> str:
-        return self.render_template("widget.html", kind="data", card=self.card.data(self.state, note))
+        return self.render_template("widget.html", kind="data", card=self.card.data(self.state, note),
+                                    animate=self.animate)

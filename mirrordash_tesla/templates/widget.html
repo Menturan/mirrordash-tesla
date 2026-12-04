@@ -159,7 +159,7 @@
             </div>
             <div class="t-led{% if card.led.limit %} has-lbl{% endif %}">
                 <div class="t-track">
-                    <div class="t-fillwrap" style="width: {{ card.led.fill }}%;"><div class="t-glow"></div><div class="t-fill"><i class="t-pulse"></i></div></div>
+                    <div class="t-fillwrap" style="width: {{ card.led.fill }}%;"><div class="t-glow"></div><div class="t-fill">{% if animate %}<i class="t-pulse"></i>{% endif %}</div></div>
                     {% if card.led.limit %}
                     <i class="t-zone" style="left: {{ card.led.limit }}%;"></i><i class="t-tick" style="left: {{ card.led.limit }}%;"></i>
                     {% endif %}

@@ -500,3 +500,9 @@ async def test_a_charge_above_the_limit_fills_the_line_to_the_real_level(tmp_pat
     module.state = replace(module.state, battery_level=95, charge_limit=90)
     card = module.data_card()
     assert card["card"]["led"]["fill"] == 95
+
+
+@pytest.mark.asyncio
+async def test_the_charging_pulse_can_be_switched_off(tmp_path):
+    assert (await make_module(tmp_path).render())["animate"] is True
+    assert (await make_module(tmp_path, charging_animation=False).render())["animate"] is False

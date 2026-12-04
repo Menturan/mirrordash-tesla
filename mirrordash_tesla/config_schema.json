@@ -232,6 +232,12 @@
       "title": "Distance unit",
       "description": "How distances are shown."
     },
+    "charging_animation": {
+      "type": "boolean",
+      "default": true,
+      "title": "Charging animation",
+      "description": "A slow pulse travels along the battery line while the car charges. It makes the mirror redraw the screen continuously while charging; switch it off to save the Raspberry Pi work."
+    },
     "insurance_start": {
       "type": "string",
       "default": "",
