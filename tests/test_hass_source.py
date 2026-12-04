@@ -239,6 +239,33 @@ def test_a_car_home_assistant_has_lost_is_a_problem_not_an_empty_parked_car(stat
     assert state is None and problem.key == "car_unavailable"
 
 
-def test_an_unavailable_status_with_a_known_battery_is_still_a_parked_car():
-    state, problem = read(car(**{"binary_sensor.status": ent(f"binary_sensor.{P}_status", "unavailable")}))
-    assert problem is None and state.activity is Activity.PARKED and state.battery_level == 76
+def test_an_unavailable_status_with_a_known_battery_keeps_the_previous_activity_or_is_unknown():
+    states = car(**{"binary_sensor.status": ent(f"binary_sensor.{P}_status", "unavailable")})
+    state, problem = read(states)
+    assert problem is None and state.activity is Activity.UNKNOWN and state.battery_level == 76
+    parked, _ = read(car())
+    again, _ = read(states, parked)
+    assert again.activity is Activity.PARKED
+
+
+def test_home_assistant_restarting_mid_charge_keeps_charging_but_invents_no_figures():
+    charging, _ = read(car(**{
+        "sensor.charging": ent(f"sensor.{P}_charging", "charging"),
+        "sensor.charger_power": ent(f"sensor.{P}_charger_power", "7.2", "kW"),
+        "sensor.charge_rate": ent(f"sensor.{P}_charge_rate", "23.6", "km/h"),
+        "sensor.time_to_full_charge": ent(f"sensor.{P}_time_to_full_charge", "2026-06-10T10:40:00+00:00")}))
+    assert charging.activity is Activity.CHARGING and charging.full_at is not None
+    back = car(**{"binary_sensor.status": ent(f"binary_sensor.{P}_status", "unavailable"),
+                  "sensor.charging": ent(f"sensor.{P}_charging", "unavailable"),
+                  "sensor.charger_power": ent(f"sensor.{P}_charger_power", "unavailable", "kW"),
+                  "sensor.charge_rate": ent(f"sensor.{P}_charge_rate", "unavailable", "km/h"),
+                  "sensor.time_to_full_charge": ent(f"sensor.{P}_time_to_full_charge", "unavailable")})
+    state, problem = read(back, charging)
+    assert problem is None and state.activity is Activity.CHARGING and state.battery_level == 76
+    assert (state.charging_power_kw, state.charge_rate_km_per_h, state.minutes_to_full, state.full_at) == (None,) * 4
+
+
+def test_an_unavailable_charging_sensor_alone_also_keeps_the_previous_activity():
+    charging, _ = read(car(**{"sensor.charging": ent(f"sensor.{P}_charging", "charging")}))
+    state, _ = read(car(**{"sensor.charging": ent(f"sensor.{P}_charging", "unknown")}), charging)
+    assert state.activity is Activity.CHARGING

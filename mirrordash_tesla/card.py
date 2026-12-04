@@ -26,7 +26,7 @@ class CardBuilder:
     def __init__(self, *, translate, language: str, tz: ZoneInfo, time_format: str, fahrenheit: bool, unit: str,
                  fields: set, clock, budget, show_api: bool, insurance_start: date | None,
                  insurance_odometer: float | None, insurance_allowed: float | None,
-                 insurance_store: InsuranceStore):
+                 insurance_store: InsuranceStore, insurance_unreadable: bool = False):
         self.translate = translate  # looked up at call time: the mirror attaches its translate after __init__
         self.language, self.tz, self.time_format = language, tz, time_format
         self.fahrenheit, self.unit, self.fields = fahrenheit, unit, fields
@@ -36,6 +36,7 @@ class CardBuilder:
         self.insurance_start = insurance_start
         self.insurance_odometer, self.insurance_allowed = insurance_odometer, insurance_allowed
         self.insurance_store = insurance_store
+        self.insurance_unreadable = insurance_unreadable  # the settings hold a date or number that can't be read
 
     # ── Text and formatting ──
     def t(self, key: str, default: str, **values) -> str:
@@ -145,7 +146,7 @@ class CardBuilder:
         if state.charging_power_kw is not None:
             parts.append(f"{self.number(state.charging_power_kw, 1)} kW")
         if state.full_at is not None:
-            parts.append(self.t("full_at", "full {time}", time=self.clock_text(state.full_at)))
+            parts.append(self.t("full_at", "full {time}", time=self.moment_text(state.full_at)))
         return " · ".join(parts)
 
     def _asleep_text(self, state: VehicleState) -> str:
@@ -183,7 +184,7 @@ class CardBuilder:
         if "power" in show and state.charging_power_kw is not None:
             stats.append((t("label_power", "Power"), f"{self.number(state.charging_power_kw, 1)} kW"))
         if "time_to_full" in show and state.full_at is not None:
-            stats.append((t("label_full", "Full"), self.clock_text(state.full_at)))
+            stats.append((t("label_full", "Full"), self.moment_text(state.full_at)))
         if "inside_temp" in show and state.inside_temp_c is not None:
             stats.append((t("label_inside", "Inside"), self.temperature(state.inside_temp_c)))
         if "outside_temp" in show and state.outside_temp_c is not None:
@@ -202,6 +203,9 @@ class CardBuilder:
     def insurance(self, state: VehicleState, dim: bool) -> dict | None:
         if "insurance" not in self.fields:
             return None
+        if self.insurance_unreadable:
+            return {"hint": self.t("insurance_check_settings",
+                                   "Insurance: check the start date and numbers in the settings")}
         today = self.clock().astimezone(self.tz).date()
         status = insurance_status(self.insurance_start, self.insurance_odometer, self.insurance_allowed,
                                   state.odometer_km, today, self.insurance_store)

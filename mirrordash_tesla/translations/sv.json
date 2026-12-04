@@ -25,6 +25,7 @@
   "insurance_left": "{value} kvar",
   "insurance_over": "{value} över",
   "insurance_of": "av {total}",
+  "insurance_check_settings": "Försäkring: kontrollera startdatum och siffror i inställningarna",
   "sentry_on": "Sentry på",
   "sentry_off": "Sentry av",
   "climate_on": "Klimat på",

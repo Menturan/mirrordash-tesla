@@ -136,9 +136,15 @@ def _open_parts(get) -> tuple[str, ...]:
     return tuple(parts)
 
 
-def _activity(get, battery_known: bool) -> Activity:
+def _lost(entity: dict | None) -> bool:
+    """The sensor is there but Home Assistant has no value for it (it is restarting, or lost the car)."""
+    return entity is not None and str(entity.get("state", "")).lower() in NOT_A_VALUE
+
+
+def _activity(get, battery_known: bool, previous: VehicleState | None = None) -> Activity:
     """Asleep wins: the "Status" connectivity sensor is off when the car sleeps or is offline. Without it,
-    a car whose battery level is unavailable is taken as asleep too."""
+    a car whose battery level is unavailable is taken as asleep too. When the Status or Charging sensor has no
+    value while other values are back, nothing says what the car does: the previous activity stays (none: unknown)."""
     status = get("binary_sensor", "status")
     if status is not None and _is_on(status) is False:
         return Activity.ASLEEP
@@ -148,7 +154,10 @@ def _activity(get, battery_known: bool) -> Activity:
     speed = _km_per_h(get("sensor", "speed"))
     if (shift and str(shift["state"]).lower() in DRIVING_SHIFTS) or (speed or 0) > 0:
         return Activity.DRIVING
-    if str(((get("sensor", "charging")) or {}).get("state", "")).lower() in ("charging", "starting"):
+    charging = get("sensor", "charging")
+    if _lost(status) or _lost(charging):
+        return previous.activity if previous else Activity.UNKNOWN
+    if str((charging or {}).get("state", "")).lower() in ("charging", "starting"):
         return Activity.CHARGING
     return Activity.PARKED
 
@@ -193,7 +202,7 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
     battery = _number(get("sensor", "battery_level"))
     if _car_lost(car, battery):
         return None, HassProblem("car_unavailable")
-    activity = _activity(get, battery is not None)
+    activity = _activity(get, battery is not None, previous)
     lock = _is_on(get("lock", "lock"))
     climate = get("climate", "climate")
     update = get("update", "update")

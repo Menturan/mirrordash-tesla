@@ -26,6 +26,7 @@ def save(path: str | None, data: dict) -> bool:
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as file:
+            os.fchmod(file.fileno(), 0o600)  # a leftover temp file keeps its old mode otherwise
             json.dump(data, file)
             file.flush()
             os.fsync(file.fileno())  # a power cut must not leave an empty file behind the rename

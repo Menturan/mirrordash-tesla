@@ -145,8 +145,9 @@ The last two are in the unit you chose under **Distance unit** (or the mirror's,
 | What you see | Likely cause and fix |
 | :--- | :--- |
 | Tesla's login page says *redirect URI mismatch* (or similar) | **Allowed redirect URI** in the Tesla app must be exactly `https://<domain>/callback`, and **Domain** in the module the same `<domain>`. |
-| `Tesla refused the registration` / the card says to check the public key | The key isn't reachable. Open `https://<domain>/.well-known/appspecific/com.tesla.3p.public-key.pem` in a browser. On GitHub Pages a missing `.nojekyll` file is the usual cause (it hides `.well-known`). Also check the file really holds your public key, not the placeholder. The module retries every ten minutes. |
-| `Could not get a partner token` | Wrong **Client ID**/**Client secret**, or the app isn't approved yet. |
+| `Tesla refused the registration` / the card says to check the public key | The key isn't reachable. Open `https://<domain>/.well-known/appspecific/com.tesla.3p.public-key.pem` in a browser. On GitHub Pages a missing `.nojekyll` file is the usual cause (it hides `.well-known`). Also check the file really holds your public key, not the placeholder. The module retries after 10 minutes, then less and less often, up to once a day. |
+| `Tesla did not accept the client ID and secret` | Wrong **Client ID**/**Client secret**, or the app isn't approved yet. |
+| `Can't reach Tesla to register the app` | The mirror's internet or Tesla's servers. It tries again later, after 10 minutes at first and then less and less often. |
 | The card says the car is **asleep** | Normal. The module does not wake it, so values are the last known ones until the car wakes by itself (or you open the Tesla app). |
 | *Monthly budget used up* | Raise **Requests per month** if your Tesla plan allows it, or wait for the next month. |
 | *Can't reach Tesla* | The mirror's internet or Tesla's servers. The card shows the last known values and retries. |

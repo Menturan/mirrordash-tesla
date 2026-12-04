@@ -25,6 +25,7 @@
   "insurance_left": "{value} left",
   "insurance_over": "{value} over",
   "insurance_of": "of {total}",
+  "insurance_check_settings": "Insurance: check the start date and numbers in the settings",
   "sentry_on": "Sentry on",
   "sentry_off": "Sentry off",
   "climate_on": "Climate on",

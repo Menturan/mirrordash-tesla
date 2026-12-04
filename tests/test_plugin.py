@@ -1056,3 +1056,132 @@ async def test_after_a_failed_first_read_the_next_good_one_shows_the_card(tmp_pa
     del tesla.errors["/vehicle_data"]
     module.the_clock.advance(3 * 3600)
     assert (await module.render())["kind"] == "data"
+
+
+# ── A list call that returns hours late (the mirror's fetch_json waits while the screen is off) ──
+class SlowList(FakeTesla):
+    """The first vehicle list answers 8 hours late: the clock has moved on when the answer arrives."""
+
+    def __init__(self, clock, hours=8):
+        super().__init__()
+        self.clock, self.hours, self.slow = clock, hours, True
+
+    async def __call__(self, url, **kwargs):
+        if self.slow and url.endswith("/api/1/vehicles"):
+            self.slow = False
+            self.clock.advance(self.hours * 3600)
+        return await super().__call__(url, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_late_list_answer_plans_from_when_it_arrived_not_from_when_it_was_asked(tmp_path):
+    from .fleet_helpers import Clock
+    clock = Clock()
+    tesla = SlowList(clock)
+    tesla.data["response"]["charge_state"]["charging_state"] = "Disconnected"
+    module = make_module(tmp_path, tesla, clock=clock)
+    await module.render()
+    arrived = clock()
+    assert module.schedule.last_attempt == arrived
+    assert module.schedule.next_read_at >= arrived + timedelta(minutes=21)
+    assert module.next_poll_at > arrived
+    clock.advance(30)
+    await module.render()
+    assert len([u for u, _ in tesla.calls if u.endswith("/vehicle_data")]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["list_fails", "asleep", "not_due"])
+async def test_a_late_answer_schedules_from_its_arrival_in_every_branch(tmp_path, how):
+    from .fleet_helpers import Clock
+    clock = Clock()
+    tesla = SlowList(clock)
+    module = make_module(tmp_path, tesla, clock=clock)
+    if how == "list_fails":
+        tesla.errors["/api/1/vehicles"] = "offline"
+    if how == "asleep":
+        tesla.vehicles[0]["state"] = "asleep"
+    if how == "not_due":
+        module.schedule = Schedule(next_read_at=NOW + timedelta(hours=9), last_attempt=NOW, was_asleep=False,
+                                   failures=0)
+    await module.render()
+    assert module.next_poll_at > clock()
+
+
+@pytest.mark.asyncio
+async def test_an_unwritable_data_dir_does_not_make_every_render_call_tesla_for_the_partner(tmp_path, monkeypatch):
+    from mirrordash_tesla import jsonfile
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = make_module(tmp_path, tesla, registered=False)
+    monkeypatch.setattr(jsonfile, "save", lambda path, data: False)  # a read-only disk
+    for _ in range(5):
+        await module.render()
+        module.the_clock.advance(30)
+    assert len([u for u, _ in tesla.calls if u.endswith("/partner_accounts")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_registration_that_could_not_be_saved_still_counts_while_running(tmp_path, monkeypatch):
+    from mirrordash_tesla import jsonfile
+    tesla = FakeTesla()
+    module = make_module(tmp_path, tesla, registered=False)
+    monkeypatch.setattr(jsonfile, "save", lambda path, data: False)
+    for _ in range(3):
+        await module.render()
+    assert len([u for u, _ in tesla.calls if u.endswith("/partner_accounts")]) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_home_assistant_preview_always_shows_a_full_time_even_when_the_sample_one_has_passed(tmp_path):
+    from .fleet_helpers import Clock
+    clock = Clock()
+    clock.advance(200 * 24 * 3600)  # the sample's fixed "full at" (2026-11-02) lies in the past
+    module = make_module(tmp_path, clock=clock, source="hass", preview=True, client_id="", client_secret="", domain="")
+    module.fetch_json = preview_fetch([])
+    card = (await module.render())["card"]
+    assert card["status"]["cls"] == "is-charging"
+    full = clock() + plugin.PREVIEW_FULL_IN
+    local = full.astimezone(module.tz)
+    assert f"{local:%H:%M}" in card["status"]["text"]
+    assert ("Full", module.card.moment_text(full)) in [(s["label"], s["value"]) for s in card["stats"]]
+
+
+# ── An insurance setting that can't be read ──
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [
+    {"insurance_start": "2026-02-31", "insurance_odometer": "18000", "insurance_allowed": "15000"},
+    {"insurance_start": "2026-01-01", "insurance_odometer": "18 000", "insurance_allowed": "15000"},
+    {"insurance_start": "2026-01-01", "insurance_odometer": "18000", "insurance_allowed": "abc"}])
+async def test_an_insurance_setting_that_cannot_be_read_shows_a_hint_instead_of_hiding_the_row(tmp_path, settings):
+    module = make_module(tmp_path, fields=["insurance"], **settings)
+    card = (await module.render())["card"]
+    assert card["insurance"] == {"hint": "Insurance: check the start date and numbers in the settings"}
+
+
+@pytest.mark.asyncio
+async def test_an_insurance_row_left_empty_on_purpose_stays_hidden_and_a_good_one_shows(tmp_path):
+    assert (await make_module(tmp_path, fields=["insurance"]).render())["card"]["insurance"] is None
+    good = make_module(tmp_path, fields=["insurance"], insurance_start="2026-01-01", insurance_odometer=11000,
+                       insurance_allowed=12000)
+    assert "hint" not in (await good.render())["card"]["insurance"]
+
+
+@pytest.mark.asyncio
+async def test_the_real_template_draws_the_insurance_hint_without_a_line(draw):
+    module = draw(fields=["insurance"], insurance_start="2026-02-31", insurance_odometer="1", insurance_allowed="2")
+    html = await module.render()
+    assert "Försäkring: kontrollera startdatum och siffror i inställningarna" in html
+    row = html.split('<div class="t-ins">')[1].split('class="t-bottom"')[0]
+    assert "t-track" not in row and "t-marker" not in row
+
+
+# ── The full time names its day when it is not today ──
+@pytest.mark.asyncio
+async def test_the_full_time_names_the_day_when_it_is_not_today(tmp_path):
+    tesla = FakeTesla()
+    tesla.data["response"]["charge_state"]["minutes_to_full_charge"] = 14 * 60  # 02:30 Stockholm, tomorrow
+    module = make_module(tmp_path, tesla, fields=["status_line", "time_to_full"])
+    card = (await module.render())["card"]
+    assert "full Jun 11 02:30" in card["status"]["text"]
+    assert ("Full", "Jun 11 02:30") in [(s["label"], s["value"]) for s in card["stats"]]

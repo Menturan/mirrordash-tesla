@@ -3,6 +3,7 @@ import logging
 import tempfile
 from dataclasses import replace
 from datetime import datetime, timedelta
+from math import ceil
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter  # on the mirror already: not in pyproject's dependencies
@@ -36,12 +37,20 @@ logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
 DEFAULT_MONTHLY_REQUESTS = 4500
+PREVIEW_FULL_IN = timedelta(hours=2, minutes=10)  # the preview's charging car is always this far from full
 # What a partner problem says, English here and translated on the card by "partner_<key>"
 PARTNER_TEXTS = {
     "unreachable": "Can't reach Tesla to register the app. Trying again later.",
     "no_token": "Tesla did not accept the client ID and secret. Check them in the settings.",
     "refused": "Tesla refused the registration (HTTP {code}). Is your public key reachable at {url} ?",
 }
+
+
+def unreadable_insurance(config, start, odometer, allowed) -> bool:
+    """Something was typed for the insurance (a date, a number) that could not be read: 2026-02-31, "12 000"."""
+    typed = lambda key: config.get(key) is not None and str(config.get(key)).strip() != ""
+    return any(typed(key) and parsed is None for key, parsed in (
+        ("insurance_start", start), ("insurance_odometer", odometer), ("insurance_allowed", allowed)))
 
 
 def partner_words(problem) -> tuple[str, dict]:
@@ -85,6 +94,8 @@ class TeslaModule:
         odometer, allowed = parse_float(config.get("insurance_odometer")), parse_float(config.get("insurance_allowed"))
         self.insurance_odometer = None if odometer is None else to_km(odometer, self.unit)
         self.insurance_allowed = None if allowed is None else to_km(allowed, self.unit)
+        # something typed that can't be read (2026-02-31, "12 000"): the card says so instead of hiding the row
+        self.insurance_unreadable = unreadable_insurance(config, self.insurance_start, odometer, allowed)
 
         # ── Saved files ── data_dir is kept and backed up; without one (a test) a throwaway folder
         data_dir = config.get("data_dir") or tempfile.mkdtemp(prefix="mirrordash_tesla_")
@@ -127,7 +138,8 @@ class TeslaModule:
             time_format=self.time_format, fahrenheit=self.fahrenheit, unit=self.unit, fields=self.fields,
             clock=lambda: self.clock(), budget=self.budget, show_api=self.source_kind == "fleet",
             insurance_start=self.insurance_start, insurance_odometer=self.insurance_odometer,
-            insurance_allowed=self.insurance_allowed, insurance_store=self.insurance_store)
+            insurance_allowed=self.insurance_allowed, insurance_store=self.insurance_store,
+            insurance_unreadable=self.insurance_unreadable)
 
         # ── Your own web address ── the Tesla login
         self.router = APIRouter()
@@ -262,16 +274,19 @@ class TeslaModule:
         self.drop_impossible_times(now)
         if self.next_poll_at and now < self.next_poll_at:
             return
-        plan = await self.poll(now)
+        plan = await self.poll()
         self.schedule = replace(self.schedule, next_read_at=plan.next_read_at)
         self.next_poll_at = plan.next_poll_at
         if self.source.busy_until and self.source.busy_until > self.next_poll_at:
             self.next_poll_at = self.source.busy_until
         self.store.save(self.state, self.next_poll_at, self.schedule, self.vehicle_key, self.vehicle_wanted)
 
-    async def poll(self, now: datetime) -> Plan:
-        """List the cars (free), then read the picked one only when the poller says so."""
+    async def poll(self) -> Plan:
+        """List the cars (free), then read the picked one only when the poller says so. The mirror's fetch_json
+        waits while the screen is off, so every plan is made from the clock when an answer arrived, never from
+        the moment the question was asked."""
         vehicle = await self.pick_listed_vehicle()
+        now = self.clock()
         if vehicle is None:
             return plan_retry(now, self.schedule.next_read_at)
         self.follow_vehicle(vehicle)
@@ -279,7 +294,7 @@ class TeslaModule:
             due = read_due_at(now, self.schedule, self.budget.spacing)
             if now < due:
                 return plan_without_read(now, self.schedule.next_read_at, due)
-        return await self.read_vehicle(now, vehicle)
+        return await self.read_vehicle(vehicle)
 
     def follow_vehicle(self, vehicle: dict) -> None:
         """Another car than the one the saved values belong to (the Car setting changed, or the list's order
@@ -299,9 +314,10 @@ class TeslaModule:
         self.problem = None if vehicle else ("vehicle_missing" if self.vehicle_wanted.strip() else "no_vehicle")
         return vehicle
 
-    async def read_vehicle(self, now: datetime, vehicle: dict) -> Plan:
+    async def read_vehicle(self, vehicle: dict) -> Plan:
         """vehicle_data when the car is online (the source makes no call for a sleeping one)."""
         new = await self.source.read(vehicle, self.state)
+        now = self.clock()  # the read may have waited too
         self.problem = self.source.problem
         if new is not None:  # a failed first read leaves no state: nothing is shown or saved as "last known"
             self.state = merge_asleep(new, self.state)
@@ -323,10 +339,21 @@ class TeslaModule:
             note = self.hass_note(problem, prefix)
         else:
             self.state = merge_asleep(state, self.state)
+            if self.preview:
+                self.state = self.previewed_full_time(self.state)
             self.store.save(self.state, None, self.schedule, self.vehicle_key, self.vehicle_wanted)
         if self.state is None:
             return self.message(note, "cloud-off")
         return self.data_card(note)
+
+    def previewed_full_time(self, state):
+        """The sample's "full at" is a fixed moment that a real clock soon passes: the preview's charging car
+        gets one ahead of now instead."""
+        now = self.clock()
+        if state.activity != Activity.CHARGING or (state.full_at is not None and state.full_at > now):
+            return state
+        full_at = (now + PREVIEW_FULL_IN).replace(second=0, microsecond=0)
+        return replace(state, full_at=full_at, minutes_to_full=max(ceil((full_at - now).total_seconds() / 60), 0))
 
     def hass_note(self, problem, prefix: str) -> str:
         if problem.key == "rejected":

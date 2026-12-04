@@ -35,16 +35,24 @@ class PartnerRegistration:
         self.file = os.path.join(data_dir, "partner.json")
         self.auth, self.fetch_json, self.clock = auth, fetch_json, clock
         self._domain: str | None = None  # the domain last asked about: what retry_at()/problem() judge by
+        self._memory: dict = {}  # what was last written: the same answers when the file can't be written
+
+    def _saved(self) -> dict:
+        return self._memory or jsonfile.load(self.file)
+
+    def _write(self, data: dict) -> None:
+        self._memory = data
+        jsonfile.save(self.file, data)  # on failure the memory still holds it until a restart
 
     def registered(self, domain: str) -> bool:
         self._domain = domain
-        saved = jsonfile.load(self.file)
+        saved = self._saved()
         return (saved.get("domain") == domain and saved.get("audience") == self.auth.audience
                 and saved.get("client_id") == self.auth.client_id)
 
     def _failure(self, domain: str | None) -> dict:
         """The saved file when its failure was for the current domain, region and client_id, else {}."""
-        saved = jsonfile.load(self.file)
+        saved = self._saved()
         domain = domain or self._domain
         for_ = saved.get("failed_for")
         if not isinstance(for_, dict) or for_.get("audience") != self.auth.audience \
@@ -67,11 +75,11 @@ class PartnerRegistration:
             return None
 
     def _failed(self, domain: str, problem: PartnerProblem) -> PartnerProblem:
-        saved = jsonfile.load(self.file)
+        saved = self._saved()
         failures = self._failure(domain).get("failures", 0)
         failures = failures if isinstance(failures, int) else 0
         wait = min(RETRY_WAIT * 2 ** min(failures, 12), RETRY_WAIT_MAX)
-        jsonfile.save(self.file, {
+        self._write({
             **saved, "failures": failures + 1, "problem": asdict(problem),
             "retry_at": (self.clock() + timedelta(seconds=wait)).isoformat(),
             "failed_for": {"domain": domain, "audience": self.auth.audience, "client_id": self.auth.client_id}})
@@ -90,6 +98,6 @@ class PartnerRegistration:
             headers={"Authorization": f"Bearer {token}"}, json={"domain": domain})
         if error:  # fetch_json doesn't hand over an error's body: only its status is known
             return self._failed(domain, PartnerProblem("refused", error, url))
-        jsonfile.save(self.file, {"domain": domain, "audience": self.auth.audience,
+        self._write({"domain": domain, "audience": self.auth.audience,
                                   "client_id": self.auth.client_id, "registered_at": self.clock().isoformat()})
         return None

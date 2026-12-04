@@ -94,3 +94,10 @@ def test_every_month_has_an_abbreviation_in_both_languages():
     for language in ("en", "sv"):
         texts = json.loads((PACKAGE / "translations" / f"{language}.json").read_text())
         assert all(f"month_{n}" in texts for n in range(1, 13)), language
+
+
+def test_pattern_messages_read_after_the_title_with_no_final_period():
+    """The core writes "<title> <message>." and uses it as the browser's tooltip."""
+    for name in ("insurance_start", "insurance_odometer", "insurance_allowed"):
+        message = PROPS[name]["pattern_message"]
+        assert message.startswith("must be ") and not message.endswith("."), message

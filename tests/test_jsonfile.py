@@ -78,3 +78,12 @@ def test_a_failing_fsync_returns_false_and_keeps_the_old_file(tmp_path, monkeypa
     assert jsonfile.save(path, {"new": True}) is False
     monkeypatch.undo()
     assert jsonfile.load(path) == {"old": True}
+
+
+def test_a_leftover_temp_file_with_a_wider_mode_is_narrowed(tmp_path):
+    path = tmp_path / "a.json"
+    leftover = tmp_path / "a.json.tmp"
+    leftover.write_text("{}", encoding="utf-8")
+    os.chmod(leftover, 0o644)
+    assert jsonfile.save(str(path), {"x": 1}) is True
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600

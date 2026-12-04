@@ -185,12 +185,16 @@
             {% endif %}
             {% if card.insurance %}
             <div class="t-ins">
+                {% if card.insurance.hint %}
+                <div class="row"><span class="l">{{ card.insurance.hint }}</span></div>
+                {% else %}
                 <div class="row"><span class="l">{{ card.insurance.label }}</span>
                     <span class="val"><span class="v">{{ card.insurance.value }}</span><span class="of">{{ card.insurance.of }}</span></span></div>
                 <div class="t-led {{ card.insurance.cls }}"><div class="t-track">
                     <div class="t-fillwrap" style="width: {{ card.insurance.fill }}%;"><div class="t-fill"></div></div>
                     <i class="t-marker" style="left: {{ card.insurance.marker }}%;"></i>
                 </div></div>
+                {% endif %}
             </div>
             {% endif %}
             {% if card.side_stats or card.tires %}
