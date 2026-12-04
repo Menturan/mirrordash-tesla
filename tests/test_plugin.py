@@ -2,6 +2,8 @@
 12:30 in Stockholm: mid-month, mid-day); nothing here depends on the real time."""
 
 import json
+from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -9,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from mirrordash_tesla import plugin
+from mirrordash_tesla.fleet.schedule import Schedule
 from mirrordash_tesla.vehicle import Activity, Tires, VehicleState
 from mirrordash_tesla.vehicle_logic import merge_asleep, pick_vehicle
 
@@ -548,3 +551,203 @@ async def test_a_charge_above_the_limit_fills_the_line_to_the_real_level(tmp_pat
 async def test_the_charging_pulse_can_be_switched_off(tmp_path):
     assert (await make_module(tmp_path).render())["animate"] is True
     assert (await make_module(tmp_path, charging_animation=False).render())["animate"] is False
+
+
+# ── Failure modes: the schedule, the global read gate and the backoffs ──
+def data_calls(module):
+    return [url for url, _ in module.tesla.calls if url.endswith("/vehicle_data")]
+
+
+def token_grants(module):
+    return [kw["data"]["grant_type"] for url, kw in module.tesla.calls if url.endswith("/token")]
+
+
+@pytest.mark.asyncio
+async def test_a_408_while_the_list_says_online_is_not_a_wake_and_backs_off_10_20_40_minutes(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.errors["/vehicle_data"] = "http 408"
+    shown = await module.render()
+    assert shown["card"]["status"]["text"].startswith("Asleep")  # still shown asleep
+    assert module.schedule.was_asleep is False and module.schedule.failures == 1 and module.budget.used == 1
+    for gap, reads in ((599, 1), (2, 2), (1199, 2), (2, 3), (2399, 3), (2, 4)):  # 10, then 20, then 40 minutes
+        module.the_clock.advance(gap)
+        await module.render()
+        assert len(data_calls(module)) == reads
+
+
+@pytest.mark.asyncio
+async def test_a_good_read_after_failures_resets_the_backoff(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.errors["/vehicle_data"] = "http 403"
+    await module.render()
+    module.the_clock.advance(601)
+    await module.render()
+    assert module.schedule.failures == 2
+    del module.tesla.errors["/vehicle_data"]
+    module.the_clock.advance(1201)
+    await module.render()
+    assert module.schedule.failures == 0 and len(data_calls(module)) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_unbillable_failure_costs_nothing_but_also_backs_off(tmp_path):
+    module = make_module(tmp_path)  # a 5xx may still have reached the car: retrying every 10 min keeps it awake
+    module.tesla.errors["/vehicle_data"] = "http 500"
+    for _ in range(4):
+        await module.render()
+        module.the_clock.advance(601)
+    assert len(data_calls(module)) == 3 and module.budget.used == 0 and module.schedule.failures == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("retry_after", "wait"), [("3600", 3600), ("0", 600), ("", 600)])
+async def test_a_429s_retry_after_wins_over_the_backoff_only_when_longer(tmp_path, retry_after, wait):
+    class TooMany(FakeTesla):
+        async def __call__(self, url, **kwargs):
+            if url.endswith("/vehicle_data"):
+                self.calls.append((url, kwargs))
+                return Answer(None, "http 429", headers={"Retry-After": retry_after} if retry_after else None)
+            return await super().__call__(url, **kwargs)
+
+    module = make_module(tmp_path, TooMany())
+    await module.render()
+    assert module.schedule.failures == 1
+    assert module.schedule.next_read_at == NOW + timedelta(seconds=wait)
+
+
+@pytest.mark.asyncio
+async def test_a_woken_car_is_not_read_sooner_than_the_spacing_after_the_last_attempt(tmp_path):
+    module = make_module(tmp_path)
+    module.schedule = Schedule(last_attempt=NOW - timedelta(seconds=60), was_asleep=True)
+    await module.render()
+    assert data_calls(module) == []  # woke 60 s after an attempt: the 180 s spacing holds it back
+    assert module.next_poll_at == NOW + timedelta(seconds=120)
+    module.the_clock.advance(121)
+    await module.render()
+    assert len(data_calls(module)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_schedule_is_saved_and_a_restart_follows_it(tmp_path):
+    first = make_module(tmp_path)
+    first.tesla.data["response"]["charge_state"]["charging_state"] = "Stopped"
+    await first.render()
+    saved = json.loads((tmp_path / "state.json").read_text())["schedule"]
+    assert saved == {"next_read_at": (NOW + timedelta(minutes=21)).isoformat(), "last_attempt": NOW.isoformat(),
+                     "was_asleep": False, "failures": 0}
+    first.the_clock.advance(300)
+    second = make_module(tmp_path, clock=first.the_clock, logged_in=False, registered=False)
+    assert second.schedule == first.schedule
+    second.next_poll_at = None  # even a poll that is due after the restart finds the suspension kept
+    await second.render()
+    assert data_calls(second) == [] and second.budget.used == 1
+
+
+@pytest.mark.asyncio
+async def test_a_file_from_before_the_schedule_existed_reads_once_at_the_first_poll(tmp_path):
+    first = make_module(tmp_path)
+    await first.render()
+    path = tmp_path / "state.json"
+    old = json.loads(path.read_text())
+    del old["schedule"]
+    path.write_text(json.dumps(old))
+    second = make_module(tmp_path, clock=first.the_clock, logged_in=False, registered=False)
+    assert second.schedule == Schedule()
+    second.the_clock.advance(601)
+    await second.render()
+    assert len(data_calls(second)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_very_first_start_reads_at_once(tmp_path):
+    module = make_module(tmp_path)
+    await module.render()
+    assert len(data_calls(module)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_partner_registration_waits_longer_each_time_and_not_for_a_restart(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = make_module(tmp_path, tesla, registered=False)
+    posts = lambda m: [u for u, _ in m.tesla.calls if u.endswith("/partner_accounts")]
+    await module.render()
+    again = make_module(tmp_path, tesla, clock=module.the_clock, registered=False)  # a restart
+    again.the_clock.advance(300)
+    shown = await again.render()
+    assert len(posts(again)) == 1 and "refused the registration" in shown["message"]["text"]  # the saved problem
+    again.the_clock.advance(301)
+    await again.render()
+    assert len(posts(again)) == 2
+    again.the_clock.advance(1199)
+    await again.render()
+    assert len(posts(again)) == 2
+    again.the_clock.advance(2)  # the second wait was 20 minutes
+    await again.render()
+    assert len(posts(again)) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_login_tries_the_partner_at_once_even_while_it_waits(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = make_module(tmp_path, tesla, registered=False)
+    await module.render()
+    del tesla.errors["/partner_accounts"]
+    assert await module.ensure_partner() is False  # waiting
+    assert await module.ensure_partner(force=True) is True and module.partner.registered(DOMAIN)
+
+
+@pytest.mark.asyncio
+async def test_a_partner_retry_time_left_by_a_wrong_clock_counts_as_due(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = make_module(tmp_path, tesla, registered=False)
+    await module.render()
+    module.the_clock.advance(-40 * 86400)  # the clock jumps back: the retry time is now 40 days ahead
+    await module.render()
+    assert len([u for u, _ in tesla.calls if u.endswith("/partner_accounts")]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_code_pasted_earlier_is_not_sent_again_after_a_callback_login(tmp_path):
+    module = make_module(tmp_path, logged_in=False, auth_response="old-pasted-code")
+    await module.render()
+    assert module.auth.logged_in
+    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
+    await module.callback(code="callback-code", state=state)
+    for _ in range(3):
+        module.the_clock.advance(3600)
+        await module.render()
+    codes = [kw["data"]["code"] for url, kw in module.tesla.calls
+             if url.endswith("/token") and kw["data"]["grant_type"] == "authorization_code"]
+    assert codes == ["old-pasted-code", "callback-code"] and module.auth.logged_in
+
+
+@pytest.mark.asyncio
+async def test_a_refused_pasted_code_does_not_log_out_the_owner(tmp_path):
+    class CodeRefused(FakeTesla):
+        async def __call__(self, url, **kwargs):
+            if (kwargs.get("data") or {}).get("grant_type") == "authorization_code":
+                self.calls.append((url, kwargs))
+                return Answer(None, "http 400")
+            return await super().__call__(url, **kwargs)
+
+    module = make_module(tmp_path, CodeRefused(), auth_response="bad-code")
+    shown = await module.render()
+    assert module.auth.logged_in and shown["kind"] == "data"
+    module.the_clock.advance(3600)
+    await module.render()
+    assert token_grants(module).count("authorization_code") == 1
+
+
+@pytest.mark.asyncio
+async def test_times_left_by_a_wrong_clock_are_treated_as_due(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.data["response"]["charge_state"]["charging_state"] = "Stopped"
+    await module.render()
+    module.next_poll_at = NOW + timedelta(days=40)
+    module.schedule = replace(module.schedule, next_read_at=NOW + timedelta(days=40))
+    module.the_clock.advance(200)
+    await module.render()
+    assert len(data_calls(module)) == 2

@@ -17,6 +17,7 @@ import urllib.parse
 from datetime import UTC, datetime, timedelta
 
 from .. import jsonfile
+from .schedule import parse_time
 
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
@@ -28,6 +29,7 @@ SCOPE = "openid offline_access vehicle_device_data"
 
 LOGIN_NEEDED = "login_needed"  # the owner has to log in to Tesla again
 UNAVAILABLE = "unavailable"  # Tesla can't be reached or had a hiccup: keep the login, try again later
+PASTED_RETRY_SECONDS = 600  # a pasted code that Tesla never saw is sent again this often, not at every render
 
 
 def now_utc() -> datetime:
@@ -73,7 +75,7 @@ class TeslaAuth:
         self.state_file = os.path.join(data_dir, "token.json")
         self.client_id, self.client_secret, self.redirect_uri = client_id, client_secret, redirect_uri
         self.audience, self.fetch_json, self.clock = audience, fetch_json, clock
-        self.state = self._load()  # refresh_token, nonce (of the login in progress), last_code
+        self.state = self._load()  # refresh_token, nonce (of the login in progress), pasted_code, pasted_retry_at
         self._access: tuple[str, datetime] | None = None  # kept in memory only: it's cheap to get a new one
 
     # ── persistence ── data_dir is kept and backed up
@@ -112,23 +114,39 @@ class TeslaAuth:
 
     async def use_pasted(self, pasted: str) -> str | None:
         """Fallback when the callback can't reach the mirror: the owner pastes the address or the code. A code
-        works once, so the same pasted text (kept in the settings) isn't sent again."""
+        works once, so the same pasted text (kept in the settings) isn't sent again; one Tesla never saw
+        (unreachable) is sent again every 10 minutes. A failed pasted code never removes an existing login."""
         code, state = parse_pasted(pasted)
-        if not code or code == self.state.get("last_code"):
+        if not code or not self._pasted_is_due(code):
             return None if self.logged_in else LOGIN_NEEDED
         if state is not None and not self.check_state(state):
             return LOGIN_NEEDED
-        return await self._exchange(code)
+        kept = self.state.get("refresh_token")
+        self.state["pasted_code"] = code
+        problem = await self._exchange(code)
+        if problem == UNAVAILABLE:
+            self.state["pasted_retry_at"] = (self.clock() + timedelta(seconds=PASTED_RETRY_SECONDS)).isoformat()
+        else:
+            self.state.pop("pasted_retry_at", None)
+        if problem and kept:  # a code that did not work must not log out whoever is logged in
+            self.state["refresh_token"] = kept
+        self._save()
+        return problem
+
+    def _pasted_is_due(self, code: str) -> bool:
+        """A new code, or the last one when Tesla never saw it and the retry time has come."""
+        if code not in (self.state.get("pasted_code"), self.state.get("last_code")):  # last_code: old files
+            return True
+        retry_at = parse_time(self.state.get("pasted_retry_at"))
+        return retry_at is not None and self.clock() >= retry_at
 
     async def _exchange(self, code: str) -> str | None:
-        self.state["last_code"] = code
-        self.state.pop("nonce", None)
         answer, error = await self.fetch_json(TOKEN_URL, method="POST", max_age=0, data={
             "grant_type": "authorization_code", "client_id": self.client_id, "client_secret": self.client_secret,
             "code": code, "audience": self.audience, "redirect_uri": self.redirect_uri})
         problem = self._take(answer, error)
-        if problem == UNAVAILABLE:  # Tesla never saw the code: a pasted one may be tried again
-            self.state.pop("last_code", None)
+        if problem != UNAVAILABLE:  # Tesla saw the code: the login nonce is used up
+            self.state.pop("nonce", None)
             self._save()
         return problem
 

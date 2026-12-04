@@ -87,6 +87,8 @@ class TeslaSource:
         self.on_request, self.on_unauthorized, self.clock = on_request, on_unauthorized, clock
         self.busy_until: datetime | None = None  # after a 429: no calls till then
         self.problem: str | None = None  # of the last call: "login_needed", "unavailable", "rate_limited"
+        self.attempted = False  # the last read() sent a vehicle_data request (whatever it answered)
+        self.failed = False  # ... and it failed, however (a 5xx or a timeout may still have reached the car)
 
     async def _get(self, path: str, billable: bool = False, **params):
         """(data, error), or (None, "no_token") with self.problem set when there is no token. Only a
@@ -132,6 +134,7 @@ class TeslaSource:
         """The car's state; on any problem the previous one (self.problem says why). Asks vehicle_data only
         when the car is online: that call on a sleeping car would wake it and drain the battery."""
         now = self.clock()
+        self.attempted = self.failed = False
         if vehicle.get("state") != "online":
             self.problem = None
             return asleep_state(previous, now)
@@ -140,6 +143,8 @@ class TeslaSource:
             return previous or VehicleState()
         data, error = await self._get(f"/api/1/vehicles/{vehicle['id']}/vehicle_data", billable=True,
                                     endpoints=ENDPOINTS)
+        self.attempted = error != "no_token"
+        self.failed = self.attempted and bool(error)
         if error == "http 408":  # it fell asleep between the list and this call
             self.problem = None
             return asleep_state(previous, now)

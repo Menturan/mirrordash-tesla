@@ -2,6 +2,7 @@ import json
 import os
 import stat
 import urllib.parse
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -134,16 +135,51 @@ async def test_partner_token_request(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_a_pasted_code_is_tried_again_when_tesla_was_unreachable(tmp_path):
-    from unittest.mock import AsyncMock
+async def test_a_pasted_code_is_tried_again_when_tesla_was_unreachable_but_only_every_10_minutes(tmp_path):
+    clock = Clock()
+    f = AsyncMock(side_effect=[Answer(None, "offline"),
+                               Answer({"access_token": "a", "refresh_token": "r", "expires_in": 3600})])
+    auth = make(tmp_path, f, clock)
+    assert await auth.use_pasted("code123") == A.UNAVAILABLE
+    clock.advance(599)
+    assert await auth.use_pasted("code123") == A.LOGIN_NEEDED and f.await_count == 1  # waits: no call
+    clock.advance(2)
+    assert await auth.use_pasted("code123") is None and auth.logged_in and f.await_count == 2
+    assert "pasted_retry_at" not in saved(tmp_path)
 
-    from mirrordash_tesla.fleet.auth import UNAVAILABLE, TeslaAuth
-    from tests.fleet_helpers import Answer, Clock
-    fetch = AsyncMock(side_effect=[Answer(None, "offline"),
-                                   Answer({"access_token": "a", "refresh_token": "r", "expires_in": 3600})])
-    auth = TeslaAuth(str(tmp_path), "id", "secret", "https://example.github.io/callback", fetch, clock=Clock())
-    assert await auth.use_pasted("code123") == UNAVAILABLE
-    assert await auth.use_pasted("code123") is None and auth.logged_in
+
+@pytest.mark.asyncio
+async def test_an_old_pasted_code_is_not_sent_again_after_a_callback_login(tmp_path):
+    f = fetch(Answer(TOKENS), Answer({"access_token": "a2", "refresh_token": "r2", "expires_in": 3600}))
+    auth = make(tmp_path, f)
+    assert await auth.use_pasted("old-code") is None
+    assert await auth.handle_callback("callback-code", urllib.parse.parse_qs(urllib.parse.urlsplit(auth.start_login('http://m/cb')).query)['state'][0]) is None
+    assert await auth.use_pasted("old-code") is None  # the same pasted text in the settings: nothing to send
+    assert f.await_count == 2 and auth.logged_in and saved(tmp_path)["refresh_token"] == "r2"
+    assert saved(tmp_path)["pasted_code"] == "old-code"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pasted_code_does_not_log_out_whoever_is_logged_in(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "keep"}))
+    f = fetch(Answer(None, "http 400"))
+    auth = make(tmp_path, f)
+    assert await auth.use_pasted("bad-code") == A.LOGIN_NEEDED
+    assert auth.logged_in and saved(tmp_path)["refresh_token"] == "keep"
+    assert await auth.use_pasted("bad-code") is None and f.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pasted_code_without_a_login_stays_logged_out(tmp_path):
+    auth = make(tmp_path, fetch(Answer(None, "http 400")))
+    assert await auth.use_pasted("bad-code") == A.LOGIN_NEEDED and not auth.logged_in
+
+
+@pytest.mark.asyncio
+async def test_a_pasted_code_from_an_old_file_with_last_code_is_not_sent_again(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r", "last_code": "used"}))
+    f = fetch()
+    assert await make(tmp_path, f).use_pasted("used") is None and f.await_count == 0
 
 
 def test_a_broken_token_file_means_logged_out_and_saving_leaves_no_temp_file(tmp_path):

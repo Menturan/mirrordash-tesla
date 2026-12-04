@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import datetime
 
 from . import jsonfile
+from .fleet.schedule import Schedule
 from .vehicle import Activity, Tires, VehicleState
 
 STORE_FILE = "state.json"
@@ -51,12 +52,18 @@ class StateStore:
         """(state, next_poll_at), each None when not saved or the file is broken."""
         data = jsonfile.load(self.path)
         try:
-            return from_dict(data["state"]), _dt(data.get("next_poll_at"))
+            state = from_dict(data["state"]) if isinstance(data.get("state"), dict) else None
         except (ValueError, KeyError, TypeError):
-            return None, None
+            state = None
+        return state, _dt(data.get("next_poll_at"))
 
-    def save(self, state: VehicleState | None, next_poll_at: datetime | None) -> None:
-        if state is None:
+    def load_schedule(self) -> Schedule:
+        """The poller's schedule; the default (nothing planned: read at once) for a file without one."""
+        return Schedule.from_dict(jsonfile.load(self.path).get("schedule"))
+
+    def save(self, state: VehicleState | None, next_poll_at: datetime | None, schedule: Schedule | None = None) -> None:
+        if state is None and schedule is None:
             return
-        jsonfile.save(self.path, {"state": to_dict(state),
-                                  "next_poll_at": next_poll_at.isoformat() if next_poll_at else None})
+        jsonfile.save(self.path, {"state": to_dict(state) if state else None,
+                                  "next_poll_at": next_poll_at.isoformat() if next_poll_at else None,
+                                  "schedule": schedule.to_dict() if schedule else None})

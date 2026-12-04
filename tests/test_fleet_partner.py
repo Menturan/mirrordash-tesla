@@ -41,11 +41,11 @@ async def test_redone_when_domain_or_region_changes(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_error_is_readable_and_not_remembered(tmp_path):
+async def test_error_is_readable_and_not_remembered_as_a_registration(tmp_path):
     p, _ = make(tmp_path, PARTNER_TOKEN, Answer(None, "http 424"))
     message = await p.ensure("mirror.example.org")
     assert "http 424" in message and "https://mirror.example.org/.well-known/appspecific/com.tesla.3p.public-key.pem" in message
-    assert not (tmp_path / "partner.json").exists()
+    assert not p.registered("mirror.example.org") and p.problem() == message
 
 
 @pytest.mark.asyncio
@@ -59,3 +59,35 @@ def test_a_broken_partner_file_counts_as_not_registered(tmp_path):
     (tmp_path / "partner.json").write_text("{broken")
     p, _ = make(tmp_path)
     assert p.registered("mirror.example.org") is False
+
+
+@pytest.mark.asyncio
+async def test_failures_double_the_wait_from_10_minutes_to_24_hours_and_a_success_resets(tmp_path):
+    clock = Clock()
+    p, _ = make(tmp_path, *[Answer(None, "http 400")] * 12, PARTNER_TOKEN, OK)
+    p.clock = clock
+    assert p.retry_at() is None
+    waits = []
+    for _ in range(12):
+        await p.ensure("mirror.example.org")
+        waits.append((p.retry_at() - clock()).total_seconds())
+    assert waits[:5] == [600, 1200, 2400, 4800, 9600] and waits[-1] == 86400
+    assert json.loads((tmp_path / "partner.json").read_text())["failures"] == 12
+    assert await p.ensure("mirror.example.org") is None  # tried again (a forced login does)
+    assert p.registered("mirror.example.org") and p.retry_at() is None and p.problem() is None
+
+
+@pytest.mark.asyncio
+async def test_the_retry_time_survives_a_restart(tmp_path):
+    p, _ = make(tmp_path, Answer(None, "http 400"))
+    await p.ensure("mirror.example.org")
+    again, _ = make(tmp_path)
+    assert again.retry_at() == p.retry_at() and again.problem() == p.problem()
+
+
+@pytest.mark.asyncio
+async def test_a_retry_time_more_than_a_day_ahead_is_a_wrong_clocks_leftover(tmp_path):
+    p, _ = make(tmp_path, Answer(None, "http 400"))
+    await p.ensure("mirror.example.org")
+    p.clock.advance(-3 * 86400)  # make() gives the registration its own clock: the time is far ahead now
+    assert p.retry_at() is None

@@ -7,8 +7,11 @@ Two kinds of request, with different rules:
 - `vehicle_data` is billable and keeps the car awake: a Tesla falls asleep only after about 15 minutes
   without one. So after a read that finds the car parked there is no read for SUSPEND, which lets it sleep.
 
-A read happens at once when the car has just woken (something happened), or when nothing was read since
-the module started; otherwise only when the car's next read is due.
+A read happens at once when the car has just woken (something happened) or when nothing is planned (the
+first start ever); otherwise only when the car's next read is due. Two rules hold for every read, a wake
+read included: it never comes sooner than the budget's spacing after the last attempt (whatever that attempt
+answered), and after any failed read the wait doubles (a 5xx or a timeout may still have
+reached the car and kept it awake), 10 minutes up to 2 hours.
 """
 
 from collections.abc import Callable
@@ -16,12 +19,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from ..vehicle import Activity
+from .schedule import Schedule
 
 DRIVING_READ = 180  # seconds between vehicle_data reads while driving
 CHARGING_READ = 600  # ... while charging
 SUSPEND = 21 * 60  # no vehicle_data this long after a read that found the car parked: it can fall asleep
 LIST_INTERVAL = 600  # how often the free list is checked while the car sleeps or reads are suspended, and the
 # retry after a failed poll
+
+FAILURE_WAIT = 600  # the wait after the first failed read; doubled for every one in a row
+FAILURE_WAIT_MAX = 2 * 3600
 
 Spacing = Callable[[float], float]  # base seconds -> seconds to wait, stretched when the budget runs ahead
 
@@ -36,9 +43,17 @@ def _in(now: datetime, seconds: float) -> datetime:
     return now + timedelta(seconds=seconds)
 
 
-def should_read(now: datetime, *, was_asleep: bool, has_read: bool, next_read_at: datetime | None) -> bool:
-    """The car is online. Read if it just woke, if nothing was read since start, or if the next read is due."""
-    return was_asleep or not has_read or next_read_at is None or now >= next_read_at
+def failure_wait(failures: int) -> float:
+    """Seconds to wait after `failures` failed reads in a row: 600, 1200, 2400, 4800, then 7200."""
+    return min(FAILURE_WAIT * 2 ** min(max(failures, 1) - 1, 10), FAILURE_WAIT_MAX)
+
+
+def read_due_at(now: datetime, schedule: Schedule, spacing: Spacing) -> datetime:
+    """When an online car may be read: now or earlier when due. A car that just woke (or nothing planned) is
+    due at once, a read otherwise when planned; never before the spacing after the last attempt."""
+    planned = None if schedule.was_asleep else schedule.next_read_at
+    gate = _in(schedule.last_attempt, spacing(DRIVING_READ)) if schedule.last_attempt else None
+    return max((t for t in (planned, gate) if t), default=now)
 
 
 def plan_after_read(now: datetime, activity: Activity, spacing: Spacing) -> Plan:
@@ -53,12 +68,34 @@ def plan_after_read(now: datetime, activity: Activity, spacing: Spacing) -> Plan
     return Plan(due, min(due, _in(now, LIST_INTERVAL)))
 
 
-def plan_without_read(now: datetime, next_read_at: datetime | None) -> Plan:
-    """The car is online but its next read is not due yet."""
+def plan_without_read(now: datetime, next_read_at: datetime | None, due: datetime | None = None) -> Plan:
+    """The car is online but its read is not due yet (`due`, by default its next read)."""
     soon = _in(now, LIST_INTERVAL)
-    return Plan(next_read_at, min(next_read_at, soon) if next_read_at else soon)
+    due = due or next_read_at
+    return Plan(next_read_at, min(due, soon) if due else soon)
 
 
 def plan_retry(now: datetime, next_read_at: datetime | None) -> Plan:
     """The list failed, the car is asleep or offline, or a read failed: check the list again later."""
     return Plan(next_read_at, _in(now, LIST_INTERVAL))
+
+
+def plan_after_failure(now: datetime, failures: int, busy_until: datetime | None) -> Plan:
+    """A read failed: wait longer after each one in a row; a 429's Retry-After wins if longer."""
+    due = max(_in(now, failure_wait(failures)), busy_until or now)
+    return Plan(due, _in(now, LIST_INTERVAL))
+
+
+def after_read(now: datetime, schedule: Schedule, *, listed_asleep: bool, attempted: bool, failed: bool,
+               problem: str | None, activity: Activity, spacing: Spacing,
+               busy_until: datetime | None) -> tuple[Schedule, Plan]:
+    """The schedule and plan after the source's read. Only the list saying asleep marks a wake (a 408 does not)."""
+    schedule = Schedule(schedule.next_read_at, now if attempted else schedule.last_attempt, listed_asleep,
+                        schedule.failures)
+    if failed:
+        failures = schedule.failures + 1
+        return Schedule(schedule.next_read_at, schedule.last_attempt, False, failures), \
+            plan_after_failure(now, failures, busy_until)
+    if listed_asleep or problem:
+        return schedule, plan_retry(now, schedule.next_read_at)
+    return Schedule(schedule.next_read_at, schedule.last_attempt, False, 0), plan_after_read(now, activity, spacing)

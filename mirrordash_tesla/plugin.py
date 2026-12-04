@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import tempfile
+from dataclasses import replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -13,25 +14,25 @@ from .fields import DEFAULTS
 from .fleet.auth import AUDIENCE_EU, AUDIENCE_NA, TeslaAuth, now_utc
 from .fleet.partner import PartnerRegistration
 from .fleet.poller import (
+    SUSPEND,
     Plan,
-    plan_after_read,
+    after_read,
     plan_retry,
     plan_without_read,
-    should_read,
+    read_due_at,
 )
-from .fleet.source import TeslaSource
+from .fleet.schedule import too_far
+from .fleet.source import MAX_WAIT, TeslaSource
 from .hass.source import fetch_state
 from .insurance import InsuranceStore
 from .login import mirror_address, page, qr_svg
 from .parse import parse_date, parse_float, to_km
 from .state_store import StateStore
 from .units import resolve_unit
-from .vehicle import Activity
 from .vehicle_logic import merge_asleep, pick_vehicle
 
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
-PARTNER_RETRY_SECONDS = 600  # a failed partner registration is tried again this often, not at every render
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
 
 
@@ -71,12 +72,9 @@ class TeslaModule:
         self.store = StateStore(data_dir)
         self.insurance_store = InsuranceStore(data_dir)
         self.state, self.next_poll_at = self.store.load()  # last known values survive a restart
-        self.next_read_at: datetime | None = None  # in memory only: after a restart one extra read is fine
-        self.was_asleep = False  # the last list said asleep/offline (or vehicle_data gave 408)
-        self.has_read = False  # a vehicle_data read succeeded since this process started
+        self.schedule = self.store.load_schedule()  # next read, last attempt, was asleep, failures: kept too
         self.problem: str | None = None  # of the last poll: a source.problem, "vehicle_missing" or "no_vehicle"
         self.partner_problem: str | None = None
-        self.partner_retry_at: datetime | None = None
 
         # ── Sources ── the mirror's fetch_json is added after __init__: every call goes through a lambda
         self.source_kind = config.get("source", "fleet")
@@ -144,15 +142,16 @@ class TeslaModule:
         return page("Logged in to Tesla. You can close this page: the mirror shows your car now.")
 
     async def ensure_partner(self, force: bool = False) -> bool:
-        """The app's one-time registration with Tesla. A failure is tried again every few minutes."""
-        now = self.clock()
+        """The app's one-time registration with Tesla. A failure waits (10 minutes, doubling to 24 hours, kept
+        over restarts) before the next try; a login (force) tries at once."""
         if self.partner.registered(self.domain):
             self.partner_problem = None
             return True
-        if not force and self.partner_retry_at and now < self.partner_retry_at:
+        retry_at = self.partner.retry_at()
+        if not force and retry_at and self.clock() < retry_at:
+            self.partner_problem = self.partner.problem()
             return False
         self.partner_problem = await self.partner.ensure(self.domain)
-        self.partner_retry_at = now + timedelta(seconds=PARTNER_RETRY_SECONDS) if self.partner_problem else None
         return self.partner_problem is None
 
     # ── What the card shows ──
@@ -209,29 +208,42 @@ class TeslaModule:
             return self.t("unreachable", "Can't reach Tesla – showing the last known values")
         return None
 
+    def horizon(self) -> timedelta:
+        """How far ahead a planned time may lie: a day more than the longest wait the budget can ask for."""
+        return timedelta(days=1, seconds=self.budget.spacing(SUSPEND))
+
+    def drop_impossible_times(self, now: datetime) -> None:
+        """A Pi can boot with a wrong clock that NTP corrects later: times left far ahead would never come."""
+        horizon = self.horizon()
+        if too_far(self.next_poll_at, now, horizon):
+            self.next_poll_at = None
+        if too_far(self.source.busy_until, now, timedelta(seconds=MAX_WAIT)):
+            self.source.busy_until = None
+        self.schedule = self.schedule.sane(now, horizon)
+
     async def poll_if_due(self) -> None:
         """Runs the poll algorithm (fleet/poller.py) once next_poll_at has passed; between polls the card is
         redrawn from the last state."""
         now = self.clock()
+        self.drop_impossible_times(now)
         if self.next_poll_at and now < self.next_poll_at:
             return
         plan = await self.poll(now)
-        self.next_read_at = plan.next_read_at
+        self.schedule = replace(self.schedule, next_read_at=plan.next_read_at)
         self.next_poll_at = plan.next_poll_at
         if self.source.busy_until and self.source.busy_until > self.next_poll_at:
             self.next_poll_at = self.source.busy_until
-        self.store.save(self.state, self.next_poll_at)
+        self.store.save(self.state, self.next_poll_at, self.schedule)
 
     async def poll(self, now: datetime) -> Plan:
         """List the cars (free), then read the picked one only when the poller says so."""
         vehicle = await self.pick_listed_vehicle()
         if vehicle is None:
-            return plan_retry(now, self.next_read_at)
-        online = vehicle.get("state") == "online"
-        if online and not should_read(now, was_asleep=self.was_asleep, has_read=self.has_read,
-                                      next_read_at=self.next_read_at):
-            self.was_asleep = False
-            return plan_without_read(now, self.next_read_at)
+            return plan_retry(now, self.schedule.next_read_at)
+        if vehicle.get("state") == "online":
+            due = read_due_at(now, self.schedule, self.budget.spacing)
+            if now < due:
+                return plan_without_read(now, self.schedule.next_read_at, due)
         return await self.read_vehicle(now, vehicle)
 
     async def pick_listed_vehicle(self) -> dict | None:
@@ -249,11 +261,11 @@ class TeslaModule:
         new = await self.source.read(vehicle, self.state)
         self.problem = self.source.problem
         self.state = merge_asleep(new, self.state)
-        self.was_asleep = new.activity == Activity.ASLEEP
-        if self.problem or self.was_asleep:
-            return plan_retry(now, self.next_read_at)
-        self.has_read = True
-        return plan_after_read(now, new.activity, self.budget.spacing)
+        self.schedule, plan = after_read(
+            now, self.schedule, listed_asleep=vehicle.get("state") != "online", attempted=self.source.attempted,
+            failed=self.source.failed, problem=self.problem, activity=new.activity, spacing=self.budget.spacing,
+            busy_until=self.source.busy_until)
+        return plan
 
     async def render_hass(self) -> str:
         url, token, prefix = ((self.hass_url or "http://homeassistant.local:8123", "preview", PREVIEW_PREFIX)
@@ -267,7 +279,7 @@ class TeslaModule:
             note = self.hass_note(problem, prefix)
         else:
             self.state = merge_asleep(state, self.state)
-            self.store.save(self.state, None)
+            self.store.save(self.state, None, self.schedule)
         if self.state is None:
             return self.message(note, "cloud-off")
         return self.data_card(note)

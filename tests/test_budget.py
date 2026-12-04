@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -108,3 +109,49 @@ def test_exhausted_wait_is_in_real_seconds_across_a_dst_change(tmp_path):
     utc = ZoneInfo("UTC")  # real seconds: 3 days 12 hours minus the hour that DST skips
     assert budget.spacing(180) == (datetime(2026, 4, 1, tzinfo=STHLM).astimezone(utc) - clock.now.astimezone(utc)).total_seconds()
     assert budget.spacing(180) == 3.5 * 86400 - 3600
+
+
+def test_the_counts_are_saved_per_month(tmp_path):
+    make(tmp_path).record(7)
+    assert json.loads((tmp_path / "budget.json").read_text()) == {"months": {"2026-06": 7}}
+
+
+def test_the_old_single_month_format_is_still_read(tmp_path):
+    (tmp_path / "budget.json").write_text(json.dumps({"month": "2026-06", "used": 41}))
+    budget = make(tmp_path)
+    assert budget.used == 41
+    budget.record()
+    assert json.loads((tmp_path / "budget.json").read_text()) == {"months": {"2026-06": 42}}
+    (tmp_path / "budget.json").write_text(json.dumps({"month": "2026-05", "used": 41}))
+    assert make(tmp_path).used == 0  # another month's count is not this month's
+
+
+@pytest.mark.parametrize("junk", ["{broken", json.dumps({"months": "x"}), json.dumps({"months": {"2026-06": "x"}}),
+                                  json.dumps([1])])
+def test_a_broken_budget_file_counts_from_zero(tmp_path, junk):
+    (tmp_path / "budget.json").write_text(junk)
+    assert make(tmp_path).used == 0
+
+
+def test_a_clock_that_jumps_to_another_month_and_back_keeps_the_current_months_count(tmp_path):
+    clock = Clock()
+    budget = make(tmp_path, clock=clock)
+    budget.record(50)
+    clock.now = datetime(2026, 4, 30, 10, 30, tzinfo=STHLM)  # a Pi that booted with a wrong clock
+    assert budget.used == 0
+    budget.record(3)
+    clock.now = datetime(2026, 6, 10, 10, 40, tzinfo=STHLM)  # NTP corrected it
+    assert budget.used == 50
+    assert make(tmp_path, clock=clock).used == 50
+
+
+def test_only_the_last_three_months_are_kept_and_the_current_one_always(tmp_path):
+    clock = Clock()
+    budget = make(tmp_path, clock=clock)
+    for month in (1, 2, 3, 4, 5, 6):
+        clock.now = datetime(2026, month, 10, 10, 30, tzinfo=STHLM)
+        budget.record(month)
+    assert json.loads((tmp_path / "budget.json").read_text())["months"] == {"2026-04": 4, "2026-05": 5, "2026-06": 6}
+    clock.now = datetime(1970, 1, 1, 1, 0, tzinfo=STHLM)  # a clock far in the past: it counts, but costs no month
+    budget.record()
+    assert json.loads((tmp_path / "budget.json").read_text())["months"] == {"2026-05": 5, "2026-06": 6, "1970-01": 1}

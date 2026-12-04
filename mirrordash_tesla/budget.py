@@ -6,6 +6,9 @@ reads as often as the car's activity deserves (its base spacing), and spacing() 
 month's spending runs ahead of a straight line from 0 at the start of the month to the limit at its end: then
 the remaining seconds are divided by the remaining requests, so continuous polling can never use the budget up
 before the month ends. Once the limit is reached we wait for the next month.
+
+The counts are kept per month (the last three), so a clock that jumps to another month and back (a Raspberry
+Pi booting with a wrong time) never resets the current month's count.
 """
 
 import os
@@ -15,6 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from . import jsonfile
 
 STORE_FILE = "budget.json"
+KEEP_MONTHS = 3
 
 
 class Budget:
@@ -27,38 +31,39 @@ class Budget:
             self.tz = ZoneInfo(tz)
         except (ZoneInfoNotFoundError, ValueError):  # unknown zone name: UTC is a harmless fallback
             self.tz = ZoneInfo("UTC")
-        self._month, self._used = self._load()
-        self._roll()
+        self._counts = self._load()
 
     def _now(self) -> datetime:
         return self.clock().astimezone(self.tz)
 
-    def _load(self) -> tuple[str | None, int]:
+    def _month(self) -> str:
+        return self._now().strftime("%Y-%m")
+
+    def _load(self) -> dict[str, int]:
+        """{"2026-06": 812, ...}; the old {"month", "used"} format is read too."""
         data = jsonfile.load(self.path)
         try:
-            return str(data["month"]), int(data["used"])
+            months = data.get("months")
+            if isinstance(months, dict):
+                return {str(k): int(v) for k, v in months.items()}
+            return {str(data["month"]): int(data["used"])}
         except (ValueError, KeyError, TypeError):
-            return None, 0
+            return {}
 
     def _save(self) -> None:
-        jsonfile.save(self.path, {"month": self._month, "used": self._used})
-
-    def _roll(self) -> None:
-        """A new calendar month (in the mirror's time zone) starts again at zero."""
-        month = self._now().strftime("%Y-%m")
-        if month != self._month:
-            self._month, self._used = month, 0
-            self._save()
+        """Keeps the current month and the latest others, `KEEP_MONTHS` in all."""
+        current = self._month()
+        others = sorted(k for k in self._counts if k != current)[-(KEEP_MONTHS - 1):]
+        self._counts = {k: self._counts[k] for k in (*others, current) if k in self._counts}
+        jsonfile.save(self.path, {"months": self._counts})
 
     def record(self, n: int = 1) -> None:
-        self._roll()
-        self._used += n
+        self._counts[self._month()] = self.used + n
         self._save()
 
     @property
     def used(self) -> int:
-        self._roll()
-        return self._used
+        return self._counts.get(self._month(), 0)
 
     @property
     def remaining(self) -> int:
