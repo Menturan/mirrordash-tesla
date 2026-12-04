@@ -49,7 +49,7 @@ While charging, the battery bar has a slow, endless glow. It runs only while the
 
 ## Installation
 
-Needs a MirrorDash newer than 0.21.4: the Tesla login uses `fetch_json(cache=False)`, so the mirror never keeps your Tesla tokens in its fetch cache.
+Needs MirrorDash 0.21.5 or newer: the Tesla login uses `fetch_json(cache=False)`, so the mirror never keeps your Tesla tokens in its fetch cache.
 
 On the mirror's admin page, open **Modules**: if the module is in the list, install it with one click.
 Or paste `git+https://github.com/Menturan/mirrordash-tesla.git` under **Modules → Add modules → Install from a Git URL or folder**.
