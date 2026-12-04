@@ -1,4 +1,5 @@
 import json
+import stat
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -164,3 +165,15 @@ def test_one_bad_month_entry_does_not_reset_the_others_and_counts_never_go_below
     assert budget.used == 12
     assert budget._counts["2026-03"] == 0
     assert set(budget._counts) == {"2026-06", "2026-03"}
+
+
+def test_the_budget_file_is_private(tmp_path):
+    budget = make(tmp_path)
+    budget.record()
+    assert stat.S_IMODE((tmp_path / "budget.json").stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("month", [["2026-06"], {"a": 1}, None, 5])
+def test_an_old_format_file_with_a_month_that_is_not_text_is_skipped(tmp_path, month):
+    (tmp_path / "budget.json").write_text(json.dumps({"month": month, "used": 7}))
+    assert make(tmp_path).used == 0

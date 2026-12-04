@@ -1,6 +1,7 @@
 """Reading what the owner typed in the module's settings: forgiving, a bad value means "not set"."""
 
 from datetime import date
+from math import isfinite
 
 from .units import KM_PER_MIL, KM_PER_MILE
 
@@ -13,10 +14,14 @@ def parse_date(text) -> date | None:
 
 
 def parse_float(value) -> float | None:
+    """A number typed or saved in the settings, with a dot or a comma ("12345,5"); empty or bad is None."""
+    if isinstance(value, str):
+        value = value.strip().replace(",", ".")
     try:
-        return float(value) if value not in (None, "") else None
+        number = float(value) if value not in (None, "") else None
     except (TypeError, ValueError):
         return None
+    return number if number is None or isfinite(number) else None
 
 
 def parse_positive_int(value, default: int) -> int:

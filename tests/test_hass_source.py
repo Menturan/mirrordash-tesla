@@ -203,3 +203,42 @@ def test_charging_figures_only_while_charging():
     state, _ = read(car(**{**figures, "sensor.charging": charging}))
     assert state.activity is Activity.CHARGING and state.charging_power_kw == 0
     assert state.minutes_to_full == 30 and state.full_at == NOW + timedelta(minutes=30)
+
+
+def ttf(text):
+    return {"sensor.charging": ent(f"sensor.{P}_charging", "charging"),
+            "sensor.time_to_full_charge": ent(f"sensor.{P}_time_to_full_charge", text)}
+
+
+@pytest.mark.parametrize("done, shown", [("2026-06-10T09:45:20+00:00", (9, 45)), ("2026-06-10T09:45:40+00:00", (9, 46)),
+                                         ("2026-06-10T11:45:00+02:00", (9, 45))])
+def test_the_full_time_is_homes_own_timestamp_rounded_to_the_minute(done, shown):
+    state, _ = read(car(**ttf(done)))
+    assert state.full_at == datetime(2026, 6, 10, *shown, tzinfo=UTC)
+    assert state.minutes_to_full == 75 + (shown[1] - 45)
+
+
+def test_the_full_time_does_not_move_with_the_clock():
+    states = car(**ttf("2026-06-10T09:45:20+00:00"))
+    first, _ = to_state(states, P, None, NOW)
+    later, _ = to_state(states, P, None, NOW + timedelta(seconds=30))
+    assert first.full_at == later.full_at == datetime(2026, 6, 10, 9, 45, tzinfo=UTC)
+
+
+def test_updated_at_never_lies_in_the_future():
+    future = ent(f"sensor.{P}_battery_level", "76", "%", updated="2026-06-10T09:00:00+00:00")  # NOW is 08:30 UTC
+    state, _ = read(car(**{"sensor.battery_level": future}))
+    assert state.updated_at == NOW.astimezone(UTC)
+
+
+@pytest.mark.parametrize("status", ["unavailable", "unknown"])
+def test_a_car_home_assistant_has_lost_is_a_problem_not_an_empty_parked_car(status):
+    states = car(**{"binary_sensor.status": ent(f"binary_sensor.{P}_status", status),
+                    "sensor.battery_level": ent(f"sensor.{P}_battery_level", "unavailable", "%")})
+    state, problem = read(states)
+    assert state is None and problem.key == "car_unavailable"
+
+
+def test_an_unavailable_status_with_a_known_battery_is_still_a_parked_car():
+    state, problem = read(car(**{"binary_sensor.status": ent(f"binary_sensor.{P}_status", "unavailable")}))
+    assert problem is None and state.activity is Activity.PARKED and state.battery_level == 76

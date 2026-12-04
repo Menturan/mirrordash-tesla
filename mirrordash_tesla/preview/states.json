@@ -52,6 +52,14 @@
     "last_updated": "2026-11-02T14:02:00+00:00"
   },
   {
+    "entity_id": "sensor.my_tesla_time_to_full_charge",
+    "state": "2026-11-02T23:30:00+00:00",
+    "attributes": {
+      "device_class": "timestamp"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
     "entity_id": "sensor.my_tesla_odometer",
     "state": "18420",
     "attributes": {

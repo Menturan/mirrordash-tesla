@@ -89,7 +89,7 @@ class TeslaAuth:
 
     def _save(self) -> None:
         """Whole or not at all, and readable by the mirror's user only: it holds a long-lived secret."""
-        if not jsonfile.save(self.state_file, self.state, private=True):
+        if not jsonfile.save(self.state_file, self.state):
             # refresh tokens are single-use: if this one is lost, a restart needs a new login
             logger.warning("Could not save the Tesla login to %s", self.state_file)
 
@@ -208,6 +208,8 @@ class TeslaAuth:
         self.state["refresh_token"] = answer.get("refresh_token") or self.state.get("refresh_token")
         if not drop_login_on_failure:  # a code exchange: this login is for the configured region
             self.state["audience"] = self.audience
+        else:  # a refresh of an older file: record the region the login works for
+            self.state.setdefault("audience", self.audience)
         self._save()
         self._access = (answer["access_token"], self.clock() + timedelta(seconds=answer.get("expires_in", 300) - 60))
         return None

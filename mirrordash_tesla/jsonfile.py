@@ -17,14 +17,14 @@ def load(path: str | None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save(path: str | None, data: dict, private: bool = False) -> bool:
-    """Write `data` atomically (a temp file next to `path`, then a rename). `private` makes the file readable
-    by its owner only. False when nothing was written (no path, or the disk said no); never raises."""
+def save(path: str | None, data: dict) -> bool:
+    """Write `data` atomically (a temp file next to `path`, then a rename). The file is readable by its
+    owner only: all of them hold something personal (VIN, odometer, client ID, tokens). False when nothing was written (no path, or the disk said no); never raises."""
     if not path:
         return False
     tmp = path + ".tmp"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o666)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(data, file)
             file.flush()

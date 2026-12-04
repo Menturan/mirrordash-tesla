@@ -483,6 +483,7 @@ async def test_the_preview_draws_from_the_sample_answers_without_login_or_settin
     assert card["hero"]["pct"] == "68" and card["status"]["cls"] == "is-charging"
     assert card["tires"]["low"] == [False, False, True, False]
     assert not any("partner_accounts" in url for url in calls)
+    assert any(stat["label"] == "Full" for stat in card["stats"])  # both sources show when it will be full
 
 
 # ── The real template ──
@@ -852,11 +853,12 @@ async def test_a_partner_problem_on_the_card_is_translated(tmp_path):
     tesla.errors["/partner_accounts"] = "http 412"
     module = translated(make_module(tmp_path, tesla, registered=False), "sv")
     text = (await module.render())["message"]["text"]
-    assert text.startswith("Tesla nekade registreringen (http 412).") and f"{DOMAIN}/.well-known" in text
+    assert text.startswith("Tesla nekade registreringen (HTTP 412).") and f"{DOMAIN}/.well-known" in text
     tesla = FakeTesla()
     tesla.errors["/token"] = "http 401"
     module = translated(make_module(subdir(tmp_path, "t"), tesla, registered=False), "sv")
-    assert (await module.render())["message"]["text"].startswith("Kunde inte hämta en partnertoken från Tesla (")
+    assert (await module.render())["message"]["text"] == \
+        "Tesla godtog inte klient-ID och klienthemlighet. Kontrollera dem i inställningarna."
 
 
 @pytest.mark.asyncio
@@ -866,7 +868,7 @@ async def test_the_callback_page_gives_the_partner_problem_in_english(tmp_path):
     module = translated(make_module(tmp_path, tesla, logged_in=False, registered=False), "sv")
     state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
     body = (await module.callback(code="c", state=state)).body.decode()
-    assert "Tesla refused the registration (http 412)" in body
+    assert "Tesla refused the registration (HTTP 412)" in body
 
 
 @pytest.mark.asyncio
@@ -930,3 +932,127 @@ async def test_an_empty_odometer_at_start_means_no_insurance_row_but_zero_is_zer
     assert (await make_module(subdir(tmp_path, "e"), insurance_odometer="", **base).render())["card"]["insurance"] is None
     shown = await make_module(subdir(tmp_path, "z"), insurance_odometer=0, **base).render()
     assert shown["card"]["insurance"]["ahead"] is True  # 18 420 km driven since 0
+
+
+PARTNER_CASES = [
+    # (what fails, the error, English words that must be on the card, words that must never be)
+    ("/partner_accounts", "offline", "Can't reach Tesla to register the app. Trying again later.", ("offline", "refused")),
+    ("/partner_accounts", "http 503", "Can't reach Tesla to register the app. Trying again later.", ("503", "refused")),
+    ("/partner_accounts", "http 429", "Can't reach Tesla to register the app. Trying again later.", ("429", "refused")),
+    ("/partner_accounts", "invalid", "Can't reach Tesla to register the app. Trying again later.", ("invalid", "refused")),
+    ("/partner_accounts", "rejected", "Tesla refused the registration (HTTP 401/403).", ("rejected",)),
+    ("/partner_accounts", "http 412", "Tesla refused the registration (HTTP 412).", ()),
+    ("/token", "offline", "Can't reach Tesla to register the app. Trying again later.", ("unavailable", "refused")),
+    ("/token", "http 401", "Tesla did not accept the client ID and secret. Check them in the settings.",
+     ("login_needed", "partner token")),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part, error, words, never", PARTNER_CASES)
+async def test_a_partner_problem_is_put_in_words_without_internal_codes(tmp_path, part, error, words, never):
+    tesla = FakeTesla()
+    tesla.errors[part] = error
+    module = translated(make_module(tmp_path, tesla, registered=False), "en")
+    text = (await module.render())["message"]["text"]
+    assert text.startswith(words)
+    assert not any(word in text for word in never)
+    assert "None" not in text and "{" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part, error, swedish", [
+    ("/partner_accounts", "offline", "Kan inte nå Tesla för att registrera appen. Försöker igen senare."),
+    ("/partner_accounts", "rejected", "Tesla nekade registreringen (HTTP 401/403)."),
+    ("/token", "http 401", "Tesla godtog inte klient-ID och klienthemlighet."),
+])
+async def test_the_partner_problems_are_translated_without_english_codes(tmp_path, part, error, swedish):
+    tesla = FakeTesla()
+    tesla.errors[part] = error
+    module = translated(make_module(tmp_path, tesla, registered=False), "sv")
+    text = (await module.render())["message"]["text"]
+    assert text.startswith(swedish)
+    assert not any(word in text for word in ("rejected", "offline", "login_needed", "unavailable"))
+
+
+# ── Home Assistant: the full time, a lost car ──
+def ha_charging_states(done="2026-06-10T12:05:30+00:00"):
+    return ha_states() + [{"entity_id": "sensor.my_tesla_time_to_full_charge", "state": done, "attributes": {},
+                           "last_updated": "2026-06-10T10:20:00+00:00"}]
+
+
+def lost_states():
+    return [{"entity_id": "binary_sensor.my_tesla_status", "state": "unavailable", "attributes": {},
+             "last_updated": "2026-06-10T10:25:00+00:00"},
+            {"entity_id": "sensor.my_tesla_battery_level", "state": "unavailable", "attributes": {},
+             "last_updated": "2026-06-10T10:25:00+00:00"}]
+
+
+@pytest.mark.asyncio
+async def test_home_assistants_full_time_gives_the_same_card_at_every_redraw(tmp_path):
+    module = ha_module(tmp_path, ha_charging_states())
+    first = (await module.render())["card"]
+    module.the_clock.advance(30)
+    again = (await module.render())["card"]
+    assert first == again
+    assert first["status"]["text"].endswith("full 14:06")  # Stockholm; rounded from 12:05:30 UTC
+
+
+@pytest.mark.asyncio
+async def test_a_car_home_assistant_lost_keeps_the_last_values_with_a_note_and_saves_nothing_empty(tmp_path):
+    module = translated(ha_module(tmp_path, ha_states()), "sv")
+    await module.render()
+    saved = (tmp_path / "state.json").read_text()
+
+    async def lost(url, **kwargs):
+        return Answer(lost_states())
+    module.fetch_json = lost
+    card = (await module.render())["card"]
+    assert card["status"]["text"] == "Home Assistant når inte bilen – visar senast kända värden"
+    assert card["hero"]["pct"] == "68" and card["dim"]
+    assert (tmp_path / "state.json").read_text() == saved
+    assert module.state.battery_level == 68 and module.state.activity is Activity.CHARGING
+
+
+@pytest.mark.asyncio
+async def test_a_car_home_assistant_lost_without_earlier_values_is_a_message(tmp_path):
+    module = translated(ha_module(tmp_path, lost_states()), "en")
+    shown = await module.render()
+    assert shown["kind"] == "message"
+    assert shown["message"]["text"] == "Home Assistant can't reach the car."  # no "last known values" to show
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_a_full_time_that_has_passed_is_not_shown(tmp_path):
+    module = translated(make_module(tmp_path), "en")
+    module.state = VehicleState(activity=Activity.CHARGING, charging_power_kw=7.2, battery_level=70,
+                                minutes_to_full=0, full_at=NOW - timedelta(minutes=1))
+    card = module.data_card()["card"]
+    assert card["status"]["text"] == "Charging · 7,2 kW"
+    assert all(s["label"] != "Full" for s in card["stats"])
+    module.state = replace(module.state, minutes_to_full=5, full_at=NOW + timedelta(minutes=5))
+    card = module.data_card()["card"]
+    assert card["status"]["text"].endswith("full 12:35") and any(s["label"] == "Full" for s in card["stats"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["http 500", "http 429", "offline", "rejected"])
+async def test_a_failed_first_vehicle_data_is_a_message_and_saves_no_empty_values(tmp_path, error):
+    tesla = FakeTesla()
+    tesla.errors["/vehicle_data"] = error
+    module = make_module(tmp_path, tesla)
+    shown = await module.render()
+    assert shown["kind"] == "message" and shown["message"]["text"] == "Can't reach Tesla. Trying again soon."
+    assert module.state is None
+    assert make_module(tmp_path).state is None  # after a restart nothing is shown as "last known" either
+
+
+@pytest.mark.asyncio
+async def test_after_a_failed_first_read_the_next_good_one_shows_the_card(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/vehicle_data"] = "http 500"
+    module = make_module(tmp_path, tesla)
+    await module.render()
+    del tesla.errors["/vehicle_data"]
+    module.the_clock.advance(3 * 3600)
+    assert (await module.render())["kind"] == "data"

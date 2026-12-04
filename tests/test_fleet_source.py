@@ -146,7 +146,7 @@ async def test_no_token_means_no_request():
     f = fetch()
     src = S.TeslaSource(f, AsyncMock(return_value=(None, "login_needed")), AUD, clock=Clock())
     assert await src.list_vehicles() is None and src.problem == "login_needed"
-    assert (await src.read(CAR, None)) == VehicleState() and src.problem == "login_needed"
+    assert (await src.read(CAR, None)) is None and src.problem == "login_needed"
     f.assert_not_called()
 
 
@@ -206,3 +206,17 @@ async def test_a_429_with_no_or_unusable_retry_after_waits_the_default(headers):
     src, _, _ = make(answer, clock=clock)
     assert await src.list_vehicles() is None
     assert src.busy_until == NOW + timedelta(seconds=S.DEFAULT_WAIT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["http 500", "http 503", "http 429", "offline", "rejected", "invalid", "http 404"])
+async def test_a_failed_first_read_gives_no_state_at_all_not_an_empty_one(error):
+    src, _, _ = make(Answer(None, error))
+    assert await src.read(CAR, None) is None and src.problem and src.failed
+
+
+@pytest.mark.asyncio
+async def test_a_read_while_rate_limited_without_values_gives_no_state():
+    src, _, _ = make(Answer(None, "http 429"))
+    await src.read(CAR, None)
+    assert await src.read(CAR, None) is None and src.problem == "rate_limited"

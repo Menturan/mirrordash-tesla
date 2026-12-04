@@ -72,7 +72,7 @@ With GitHub Pages (recommended):
 
 On any other HTTPS domain: put the same files at the root, so that the address from step 5 works there. The `.nojekyll` file is for GitHub only.
 
-`callback.html` is the page Tesla sends your phone to after login (`https://<domain>/callback`; GitHub Pages serves `callback.html` for `/callback`). It passes the browser on to your mirror, but only to addresses on a home network, never to an outside address.
+`callback.html` is the page Tesla sends your phone to after login (`https://<domain>/callback`; GitHub Pages serves `callback.html` for `/callback`). It passes the browser on to your mirror, but only to the mirror's own callback address (`/api/modules/<name>/callback`) on a home network, never to an outside address or another page.
 
 ### 5. Module settings
 

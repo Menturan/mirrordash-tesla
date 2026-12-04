@@ -27,9 +27,17 @@ def test_save_without_a_path_does_nothing(tmp_path):
     assert jsonfile.save(None, {"x": 1}) is False
 
 
-def test_private_file_is_readable_by_the_owner_only(tmp_path):
+def test_every_file_is_readable_by_the_owner_only(tmp_path):
     path = tmp_path / "secret.json"
-    assert jsonfile.save(str(path), {"t": 1}, private=True) is True
+    assert jsonfile.save(str(path), {"t": 1}) is True
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_file_written_loosely_before_is_private_after_the_next_save(tmp_path):
+    path = tmp_path / "old.json"
+    path.write_text("{}")
+    path.chmod(0o644)
+    jsonfile.save(str(path), {"t": 1})
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 

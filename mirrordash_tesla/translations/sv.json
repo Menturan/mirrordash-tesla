@@ -49,8 +49,10 @@
   "hass_no_entities": "Ingen Tesla hittades med prefixet ”{prefix}”.",
   "hass_candidates": "Menade du: {list}?",
   "hass_error": "Kunde inte läsa från Home Assistant.",
-  "partner_no_token": "Kunde inte hämta en partnertoken från Tesla ({detail}). Kontrollera klient-ID och klienthemlighet.",
-  "partner_refused": "Tesla nekade registreringen ({detail}). Går din publika nyckel att nå på {url} ?",
+  "hass_car_unavailable": "Home Assistant når inte bilen – visar senast kända värden",
+  "partner_no_token": "Tesla godtog inte klient-ID och klienthemlighet. Kontrollera dem i inställningarna.",
+  "partner_refused": "Tesla nekade registreringen (HTTP {code}). Går din publika nyckel att nå på {url} ?",
+  "partner_unreachable": "Kan inte nå Tesla för att registrera appen. Försöker igen senare.",
   "partner_waiting": "Väntar på att registrera appen hos Tesla. Försöker igen snart.",
   "date_time": "{day} {month} {time}",
   "month_1": "jan",
@@ -64,5 +66,7 @@
   "month_9": "sep",
   "month_10": "okt",
   "month_11": "nov",
-  "month_12": "dec"
+  "month_12": "dec",
+  "unreachable_no_data": "Når inte Tesla. Försöker igen snart.",
+  "hass_car_unavailable_no_data": "Home Assistant når inte bilen."
 }

@@ -312,3 +312,11 @@ async def test_an_exchange_and_a_refresh_never_overlap(tmp_path):
     assert kinds[:2] != ["start", "start"] and kinds == ["start", "end"] * (len(kinds) // 2)
     # a refresh that runs after the exchange never presents the token the exchange replaced
     assert ("start", "refresh_token", "r0") not in events[2:]
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_records_the_region_in_a_token_file_that_had_none(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r"}))
+    a = make(tmp_path, fetch(Answer(TOKENS)))
+    assert await a.access_token() == ("acc1", None)
+    assert saved(tmp_path)["audience"] == A.AUDIENCE_EU

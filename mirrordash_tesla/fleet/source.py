@@ -137,8 +137,8 @@ class TeslaSource:
             return None
         return [{k: v.get(k) for k in ("id", "vin", "display_name", "state")} for v in items if isinstance(v, dict)]
 
-    async def read(self, vehicle: dict, previous: VehicleState | None) -> VehicleState:
-        """The car's state; on any problem the previous one (self.problem says why). Asks vehicle_data only
+    async def read(self, vehicle: dict, previous: VehicleState | None) -> VehicleState | None:
+        """The car's state; on any problem the previous one, None when there is none (self.problem says why). Asks vehicle_data only
         when the car is online: that call on a sleeping car would wake it and drain the battery."""
         now = self.clock()
         self.attempted = self.failed = False
@@ -147,7 +147,7 @@ class TeslaSource:
             return asleep_state(previous, now)
         if self._is_busy():
             self.problem = "rate_limited"
-            return previous or VehicleState()
+            return previous
         data, error = await self._get(f"/api/1/vehicles/{vehicle['id']}/vehicle_data", billable=True,
                                     endpoints=ENDPOINTS)
         self.attempted = error != "no_token"
@@ -156,9 +156,9 @@ class TeslaSource:
             self.problem = None
             return asleep_state(previous, now)
         if error == "no_token":
-            return previous or VehicleState()
+            return previous
         self._set_problem(error)
         if error or not data:
-            return previous or VehicleState()
+            return previous
         state = to_state(data.get("response") or {}, previous, now)
         return state if state.name or not vehicle.get("display_name") else replace(state, name=vehicle["display_name"])

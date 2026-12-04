@@ -27,7 +27,7 @@ DRIVING_SHIFTS = {"d", "r", "n"}  # tesla_fleet gives p/d/r/n
 class HassProblem:
     """Why the car couldn't be read. `key` is for the card's message; `candidates` for the settings hint."""
 
-    key: str  # "rejected", "offline", "invalid", "no_entities", or fetch_json's own error
+    key: str  # "rejected", "offline", "invalid", "no_entities", "car_unavailable", or fetch_json's own error
     candidates: tuple[str, ...] = ()  # prefixes that look like a Tesla (they have a "battery_level")
 
 
@@ -153,20 +153,28 @@ def _activity(get, battery_known: bool) -> Activity:
     return Activity.PARKED
 
 
-def _minutes_until(entity: dict | None, now: datetime) -> int | None:
-    """The "Time to full charge" sensor is a timestamp (when charging completes)."""
+def _full_at(entity: dict | None) -> datetime | None:
+    """The "Time to full charge" sensor is a timestamp: when charging completes. It is Home Assistant's own
+    time, rounded to the minute, never worked out from the clock, so it stays put between two reads."""
     if not entity or str(entity.get("state", "")).lower() in NOT_A_VALUE:
         return None
     done = _timestamp(entity["state"])
     if done is None:
         return None
-    return max(ceil((done - now).total_seconds() / 60), 0)
+    return (done.astimezone(UTC) + timedelta(seconds=30)).replace(second=0, microsecond=0)
+
+
+def _car_lost(car: dict, battery: float | None) -> bool:
+    """Home Assistant lost the car: its "Status" sensor is there but unavailable or unknown, and so is the
+    battery level. (A sleeping car has status "off": that is not lost.)"""
+    status = car.get(("binary_sensor", "status"))
+    return (status is not None and str(status.get("state", "")).lower() in NOT_A_VALUE and battery is None)
 
 
 def to_state(states_json, prefix: str, previous: VehicleState | None,
              now: datetime) -> tuple[VehicleState | None, HassProblem | None]:
     """Turn HA's /api/states answer into a VehicleState. `now` (aware) and `previous` keep it pure:
-    the time to full charge is relative to `now`, and asleep_since survives from the previous state."""
+    `now` caps updated_at and gives asleep_since, which survives from the previous state."""
     if not isinstance(states_json, list):
         return None, HassProblem("invalid")
     car = _entities_of_car(states_json, prefix.strip().rstrip("_"))
@@ -183,6 +191,8 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
         return entity
 
     battery = _number(get("sensor", "battery_level"))
+    if _car_lost(car, battery):
+        return None, HassProblem("car_unavailable")
     activity = _activity(get, battery is not None)
     lock = _is_on(get("lock", "lock"))
     climate = get("climate", "climate")
@@ -194,7 +204,7 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
 
     charge_limit = _number(get("number", "charge_limit"))
     charging = activity is Activity.CHARGING  # HA reports 0 (or an old time) for these otherwise
-    minutes = _minutes_until(get("sensor", "time_to_full_charge"), now) if charging else None
+    full_at = _full_at(get("sensor", "time_to_full_charge")) if charging else None
     state = VehicleState(
         activity=activity,
         battery_level=None if battery is None else round(battery),
@@ -202,8 +212,8 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
         charge_limit=None if charge_limit is None else round(charge_limit),
         charging_power_kw=_kw(get("sensor", "charger_power")) if charging else None,
         charge_rate_km_per_h=_km_per_h(get("sensor", "charge_rate")) if charging else None,
-        minutes_to_full=minutes,
-        full_at=None if minutes is None else now + timedelta(minutes=minutes),
+        minutes_to_full=None if full_at is None else max(ceil((full_at - now).total_seconds() / 60), 0),
+        full_at=full_at,
         locked=None if lock is None else not lock,  # _is_on reads "unlocked" as on
         open_parts=_open_parts(get),
         inside_temp_c=_celsius(get("sensor", "inside_temperature")),
@@ -215,15 +225,16 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
         software_version=((update or {}).get("attributes") or {}).get("installed_version"),
         tires=Tires(*(_bar(get("sensor", f"tire_pressure_{corner}"))
                       for corner in ("front_left", "front_right", "rear_left", "rear_right"))),
-        updated_at=_latest_update(used),
+        updated_at=_latest_update(used, now),
         asleep_since=asleep_since,
     )
     return state, None
 
 
-def _latest_update(entities: list[dict]) -> datetime | None:
+def _latest_update(entities: list[dict], now: datetime) -> datetime | None:
+    """When Home Assistant last updated any of the car's entities, but never later than now."""
     times = [t for t in (_timestamp(e.get("last_updated")) for e in entities if e.get("last_updated")) if t]
-    return max(times).astimezone(UTC) if times else None
+    return min(max(times), now).astimezone(UTC) if times else None
 
 
 async def fetch_state(fetch_json, url: str, token: str, prefix: str, previous: VehicleState | None,

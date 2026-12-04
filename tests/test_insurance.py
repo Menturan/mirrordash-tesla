@@ -1,3 +1,4 @@
+import stat
 from datetime import date
 
 from mirrordash_tesla.insurance import InsuranceStore, anniversary, insurance_status
@@ -83,3 +84,8 @@ def test_store_survives_a_broken_file_and_writes_whole_files(tmp_path):
     assert store.load() == {"a": 1}
     assert not (tmp_path / "insurance.json.tmp").exists()
     assert InsuranceStore(None).load() == {}
+
+
+def test_the_insurance_file_is_private(tmp_path):
+    InsuranceStore(str(tmp_path)).save({"x": 1})
+    assert stat.S_IMODE((tmp_path / "insurance.json").stat().st_mode) == 0o600

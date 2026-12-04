@@ -29,17 +29,30 @@ from .login import mirror_address, page, qr_svg
 from .parse import parse_date, parse_float, parse_positive_int, to_km
 from .state_store import StateStore
 from .units import resolve_unit
+from .vehicle import Activity
 from .vehicle_logic import merge_asleep, pick_vehicle
 
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
 DEFAULT_MONTHLY_REQUESTS = 4500
-# What a partner problem says, by PartnerProblem.key: English here, translated on the card by "partner_<key>"
+# What a partner problem says, English here and translated on the card by "partner_<key>"
 PARTNER_TEXTS = {
-    "no_token": "Could not get a partner token from Tesla ({detail}). Check the client ID and secret.",
-    "refused": "Tesla refused the registration ({detail}). Is your public key reachable at {url} ?",
+    "unreachable": "Can't reach Tesla to register the app. Trying again later.",
+    "no_token": "Tesla did not accept the client ID and secret. Check them in the settings.",
+    "refused": "Tesla refused the registration (HTTP {code}). Is your public key reachable at {url} ?",
 }
+
+
+def partner_words(problem) -> tuple[str, dict]:
+    """(key into PARTNER_TEXTS, its values) for a PartnerProblem, never showing an internal word: a Tesla that
+    can't be reached (offline, 5xx, 429, a bad answer) is not a refusal."""
+    detail = problem.detail
+    if detail in ("offline", "unavailable", "invalid") or detail.startswith(("http 5", "http 429")):
+        return "unreachable", {}
+    if problem.key == "no_token":
+        return "no_token", {}
+    return "refused", {"code": "401/403" if detail == "rejected" else detail.removeprefix("http "), "url": problem.url}
 
 
 class TeslaModule:
@@ -126,9 +139,9 @@ class TeslaModule:
 
     def partner_text(self, problem, translated: bool = True) -> str:
         """The owner's words for a PartnerProblem (the phone's callback page takes the English ones)."""
-        default = PARTNER_TEXTS.get(problem.key, PARTNER_TEXTS["refused"])
-        values = {"detail": problem.detail, "url": problem.url}
-        return self.t(f"partner_{problem.key}", default, **values) if translated else default.format(**values)
+        key, values = partner_words(problem)
+        default = PARTNER_TEXTS[key]
+        return self.t(f"partner_{key}", default, **values) if translated else default.format(**values)
 
     # ── Logging in ──
     def login_address(self) -> str:
@@ -223,6 +236,8 @@ class TeslaModule:
                           vehicle=self.vehicle_wanted)
         if self.problem == "no_vehicle":
             return self.t("no_vehicle", "No car on this Tesla account.")
+        if self.problem and self.state is None:  # nothing known yet: no "last known values" to speak of
+            return self.t("unreachable_no_data", "Can't reach Tesla. Trying again soon.")
         if self.problem:
             return self.t("unreachable", "Can't reach Tesla – showing the last known values")
         return None
@@ -288,11 +303,12 @@ class TeslaModule:
         """vehicle_data when the car is online (the source makes no call for a sleeping one)."""
         new = await self.source.read(vehicle, self.state)
         self.problem = self.source.problem
-        self.state = merge_asleep(new, self.state)
+        if new is not None:  # a failed first read leaves no state: nothing is shown or saved as "last known"
+            self.state = merge_asleep(new, self.state)
         self.schedule, plan = after_read(
             now, self.schedule, listed_asleep=vehicle.get("state") != "online", attempted=self.source.attempted,
-            failed=self.source.failed, problem=self.problem, activity=new.activity, spacing=self.budget.spacing,
-            busy_until=self.source.busy_until)
+            failed=self.source.failed, problem=self.problem, activity=new.activity if new else Activity.UNKNOWN,
+            spacing=self.budget.spacing, busy_until=self.source.busy_until)
         return plan
 
     async def render_hass(self) -> str:
@@ -317,6 +333,10 @@ class TeslaModule:
             return self.t("hass_rejected", "Home Assistant rejected the token. Check it in the module's settings.")
         if problem.key == "offline":
             return self.t("hass_offline", "Can't reach Home Assistant.")
+        if problem.key == "car_unavailable" and self.state is None:
+            return self.t("hass_car_unavailable_no_data", "Home Assistant can't reach the car.")
+        if problem.key == "car_unavailable":
+            return self.t("hass_car_unavailable", "Home Assistant can't reach the car – showing the last known values")
         if problem.key == "no_entities":
             text = self.t("hass_no_entities", "No Tesla found with the prefix “{prefix}”.", prefix=prefix)
             if problem.candidates:

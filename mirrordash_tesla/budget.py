@@ -44,7 +44,8 @@ class Budget:
         data = jsonfile.load(self.path)
         months = data.get("months")
         if not isinstance(months, dict):
-            months = {data["month"]: data["used"]} if "month" in data and "used" in data else {}
+            old = data.get("month")
+            months = {old: data["used"]} if isinstance(old, str) and "used" in data else {}
         counts = {}
         for month, used in months.items():  # one bad entry is skipped, never the whole file
             try:

@@ -41,7 +41,7 @@
 
   function say(text, cls) { msg.textContent = text; msg.className = cls || ""; }
 
-  // Allowed targets: http(s) on the local network, path ending in /callback.
+  // Allowed targets: http(s) on the local network, path exactly /api/modules/<name>/callback.
   function isLocalHost(h) {
     h = h.toLowerCase();
     if (h === "localhost" || h.endsWith(".local")) return true;
@@ -60,7 +60,7 @@
       if (typeof cb !== "string") return null;
       var u = new URL(cb);
       if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) return null;
-      if (!isLocalHost(u.hostname) || !u.pathname.endsWith("/callback")) return null;
+      if (!isLocalHost(u.hostname) || !/^\/api\/modules\/[A-Za-z0-9_-]+\/callback$/.test(u.pathname)) return null;
       return u;
     } catch (e) { return null; }
   }

@@ -79,6 +79,8 @@ class CardBuilder:
         """The card for `state`; `note` (a problem) replaces the status line and dims the values."""
         if note:  # what is old is not "charging at 7 kW, full at 14:40" any more
             state = replace(state, charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None, full_at=None)
+        elif state.full_at is not None and state.full_at < self.clock():  # stale, or the clock was corrected
+            state = replace(state, minutes_to_full=None, full_at=None)
         charging = state.activity == Activity.CHARGING
         low = state.battery_level is not None and state.battery_level < LOW_BATTERY and not charging
         dim = state.activity == Activity.ASLEEP or bool(note)

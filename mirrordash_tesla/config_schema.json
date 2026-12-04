@@ -243,21 +243,24 @@
       "default": "",
       "title": "Start date",
       "description": "Start of the insurance year, as YYYY-MM-DD. Blank: no mileage line.",
-      "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
+      "pattern": "^(\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01]))?$",
       "pattern_message": "Write the date as YYYY-MM-DD.",
       "group": "Insurance mileage"
     },
     "insurance_odometer": {
-      "type": "number",
-      "minimum": 0,
+      "type": "string",
+      "default": "",
+      "pattern": "^(\\d+([.,]\\d+)?)?$",
+      "pattern_message": "Write a number, e.g. 12345 or 12345.5.",
       "title": "Odometer at start",
       "description": "The odometer on the start date, in the unit above. Leave empty for no countdown; 0 is a brand-new car.",
       "group": "Insurance mileage"
     },
     "insurance_allowed": {
-      "type": "number",
-      "default": 0,
-      "minimum": 0,
+      "type": "string",
+      "default": "",
+      "pattern": "^(\\d+([.,]\\d+)?)?$",
+      "pattern_message": "Write a number, e.g. 12000 or 12000.5.",
       "title": "Allowed distance per year",
       "description": "What your insurance allows per year, in the unit above. 0: no mileage line.",
       "group": "Insurance mileage"
