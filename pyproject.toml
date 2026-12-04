@@ -10,7 +10,9 @@ authors = [
 ]
 # The mirror provides the rest (rendering, fetch_json/fetch, translations, fastapi); add only what else
 # plugin.py imports
-dependencies = []
+dependencies = [
+    "segno~=1.6.6",
+]
 
 [project.entry-points."mirrordash.modules"]
 mirrordash_tesla = "mirrordash_tesla.plugin:TeslaModule"
@@ -19,6 +21,7 @@ mirrordash_tesla = "mirrordash_tesla.plugin:TeslaModule"
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "jinja2>=3.1",  # the mirror's own, to draw the template in the tests
     "fastapi>=0.115",  # the mirror's, for the tests of a module with its own web address
 ]
 
@@ -28,3 +31,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["mirrordash_tesla"]
+
+[tool.pytest.ini_options]
+asyncio_default_fixture_loop_scope = "function"

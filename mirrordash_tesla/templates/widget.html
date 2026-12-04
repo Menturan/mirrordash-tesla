@@ -1,57 +1,235 @@
-<!-- Built from the component library at http://localhost:8000/design. Each part is marked like plugin.py's. -->
-
-<!-- ── Your own CSS ── only this module gets it; use the mirror's colours, never a background -->
+<!-- The card is drawn from what plugin.py hands over: kind is "data", "login" or "message". No scripts. -->
 <style>
-    .since { color: var(--color-dimmed-charcoal); }
+    .tesla { container-type: inline-size; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .tesla .module-header { margin-bottom: 4px; }
+    .tesla .ic { width: 16px; height: 16px; flex: none; display: inline-flex; }
+    .tesla .ic i, .tesla .ic svg { display: block; width: 100%; height: 100%; }
+    .tesla .l { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-dimmed-charcoal); }
+
+    /* status line */
+    .t-status { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 300; color: var(--color-high-contrast); }
+    .t-status.is-charging { color: var(--color-status-online); }
+    .t-status.asleep { color: var(--color-dimmed-charcoal); }
+    .t-status.err { color: var(--color-error); font-size: 14px; }
+    .t-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--color-high-contrast); flex: none; }
+    .t-status span { min-width: 0; overflow-wrap: anywhere; }
+
+    /* battery and range */
+    .t-card { display: flex; flex-direction: column; gap: 12px; }
+    .t-body { display: flex; flex-direction: column; gap: 12px; }
+    .t-dim .t-body { opacity: .62; }
+    .t-hero { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-top: 2px; }
+    .t-pct { font-size: clamp(46px, 14cqi, 68px); font-weight: 150; line-height: .95; letter-spacing: -.035em; color: var(--color-high-contrast); }
+    .t-pct small { font-size: .38em; font-weight: 200; color: var(--color-standard-gray); margin-left: 3px; letter-spacing: 0; }
+    .t-rngcol { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; padding-bottom: 4px; }
+    .t-rng { font-size: clamp(20px, 6cqi, 28px); font-weight: 200; color: var(--color-high-contrast); line-height: 1; }
+    .t-rng small { font-size: .55em; color: var(--color-standard-gray); }
+    .t-rate { font-size: 11px; letter-spacing: .06em; color: var(--color-status-online); }
+    .is-low .t-pct, .is-low .t-rng { color: var(--color-error); }
+
+    /* LED line: the charge, a dotted track beyond the charge limit and a tick at the limit */
+    .t-led { position: relative; margin: 12px 0 4px; --c: var(--color-high-contrast); }
+    .t-led.has-lbl { margin-bottom: 22px; }
+    .t-track { position: relative; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .12); }
+    .t-fillwrap { position: absolute; left: 0; top: 0; height: 100%; min-width: 3px; }
+    .t-glow { position: absolute; inset: 0; border-radius: 2px; box-shadow: 0 0 7px var(--c); opacity: .55; }
+    .t-fill { position: relative; height: 100%; border-radius: 2px; background: var(--c); overflow: hidden; }
+    .is-charging .t-led { --c: var(--color-status-online); }
+    .is-low .t-led { --c: var(--color-error); }
+    .is-dim .t-led { --c: var(--color-dimmed-charcoal); }
+    .is-dim .t-glow { display: none; }
+    .t-zone { position: absolute; top: 0; bottom: 0; right: 0; border-radius: 0 2px 2px 0;
+        background: repeating-linear-gradient(90deg, rgba(255, 255, 255, .42) 0 2px, transparent 2px 5px); }
+    .t-tick { position: absolute; top: -4px; width: 1.5px; height: 12px; margin-left: -.75px; background: var(--color-high-contrast); border-radius: 1px; }
+    .t-limlbl { position: absolute; top: 14px; transform: translateX(-100%); font-size: 10.5px; letter-spacing: .1em;
+        text-transform: uppercase; color: var(--color-dimmed-charcoal); white-space: nowrap; }
+    /* the pulse travels only while charging, and not at all for someone who asked for less motion */
+    .t-pulse { position: absolute; top: -2px; bottom: -2px; width: 34px; left: -34px; display: none;
+        background: radial-gradient(ellipse at center, rgba(255, 255, 255, .95) 0, rgba(255, 255, 255, .35) 40%, transparent 70%); }
+    .is-charging .t-pulse { display: block; animation: t-pulse 2.8s ease-in-out infinite; }
+    @keyframes t-pulse { 0% { left: -34px; opacity: 0; } 15% { opacity: 1; } 85% { opacity: 1; } 100% { left: 100%; opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { .is-charging .t-pulse { animation: none; display: none; } }
+
+    .t-low { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--color-error); }
+
+    /* chips and stats */
+    .t-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .t-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--color-high-contrast);
+        border: 1px solid var(--color-dimmed-charcoal); border-radius: 999px; padding: 4px 12px 4px 9px; }
+    .t-chip .ic { width: 14px; height: 14px; }
+    .t-chip.off { color: var(--color-standard-gray); }
+    .t-chip.warn { color: var(--color-error); border-color: var(--color-error); }
+    .t-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(4.5rem, 1fr)); gap: 8px; }
+    .t-stat { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .t-stat .v { font-size: 17px; font-weight: 300; color: var(--color-high-contrast); white-space: nowrap; }
+
+    /* insurance: a thin grey line, a small marker where you should be today */
+    .t-ins .row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .t-ins .val { display: flex; align-items: baseline; gap: 6px; }
+    .t-ins .val .v { font-size: 15px; font-weight: 300; color: var(--color-high-contrast); }
+    .t-ins .val .of { font-size: 12px; color: var(--color-dimmed-charcoal); }
+    .t-ins .t-led { margin: 8px 0 0; --c: var(--color-standard-gray); }
+    .t-ins .t-track { height: 2px; border-radius: 1px; }
+    .t-ins .t-fill { border-radius: 1px; }
+    .t-ins .t-fillwrap { min-width: 2px; }
+    .t-ins .t-glow { display: none; }
+    .t-ins .is-warnline { --c: var(--color-error); }
+    .t-ins .is-dim { --c: var(--color-dimmed-charcoal); }
+    .t-marker { position: absolute; top: -3px; width: 1.5px; height: 8px; margin-left: -.75px; background: var(--color-high-contrast);
+        border-radius: 1px; box-shadow: 0 0 0 1px var(--color-void, #000); }
+
+    /* the bottom row: odometer and software on the left, the tyres seen from above on the right */
+    .t-bottom { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+    .t-stack { display: flex; flex-direction: column; gap: 14px; }
+    .t-tirebox { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; margin-left: auto; }
+    .t-tires { display: grid; grid-template-columns: auto 56px auto; grid-template-rows: 1fr 1fr; gap: 0 12px;
+        align-items: center; height: 104px; font-size: 16px; font-weight: 300; color: var(--color-high-contrast); }
+    .t-tires .tv:nth-child(1) { grid-column: 1; grid-row: 1; justify-self: end; }
+    .t-tires svg { grid-column: 2; grid-row: 1 / 3; width: 56px; height: 104px; color: var(--color-dimmed-charcoal); }
+    .t-tires .tv:nth-child(3) { grid-column: 3; grid-row: 1; }
+    .t-tires .tv:nth-child(4) { grid-column: 1; grid-row: 2; justify-self: end; }
+    .t-tires .tv:nth-child(5) { grid-column: 3; grid-row: 2; }
+    .t-tires .tw { fill: var(--color-standard-gray); stroke: none; }
+    .t-tires .tw.low { fill: var(--color-error); }
+    .t-tires .tv.low { color: var(--color-error); }
+
+    /* footer */
+    .t-foot { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--color-dimmed-charcoal);
+        border-top: 1px solid rgba(255, 255, 255, .12); padding-top: 8px; margin-top: 2px; }
+    .t-foot span { white-space: nowrap; }
+    .t-foot .err { color: var(--color-error); }
+
+    /* login */
+    .t-login { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+    .t-login h3 { font-size: 44px; font-weight: 150; letter-spacing: -.03em; color: var(--color-high-contrast); line-height: 1; }
+    .t-login p { font-size: 14px; color: var(--color-standard-gray); line-height: 1.5; max-width: 300px; }
+    .t-loginrow { display: flex; gap: 18px; align-items: center; margin-top: 6px; padding-top: 14px;
+        border-top: 1px solid rgba(255, 255, 255, .12); }
+    .t-loginside { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .t-qr { width: 96px; height: 96px; flex: none; }
+    .t-qr svg { display: block; width: 100%; height: 100%; border-radius: 4px; }
+    .t-url { font-size: 13px; color: var(--color-high-contrast); font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+    .t-hint { font-size: 11.5px; color: var(--color-dimmed-charcoal); line-height: 1.45; }
+    .tesla .module-message span { overflow-wrap: anywhere; }
+
+    @container (max-width: 19rem) {
+        .t-foot span:last-child:not(:first-child) { display: none; }
+        .t-stat .v { font-size: 15px; }
+        .t-stats { gap: 6px; }
+        .t-ins .val .v { font-size: 14px; }
+    }
 </style>
 
-<div class="flex-column">
+<div class="tesla">
     {% if show_header %}
-    <h2 class="module-header">{{ heading or translations.get("title", "Tesla") }}</h2>
+    <h2 class="module-header">{{ heading or translations.get("title", "My car") }}</h2>
     {% endif %}
-    {% if data %}
-    <span class="display-lg">{{ data.value }}</span>
-    {% if layout == "grid" %}
-    <div class="stats-grid">
-        {% for label, value in data.rows %}
-        <div class="stats-grid__item">
-            <span class="stats-grid__value">{{ value }}</span>
-            <span class="stats-grid__label">{{ label }}</span>
+
+    {% if kind == "message" %}
+    <div class="module-message"><i data-lucide="{{ message.icon }}"></i><span>{{ message.text }}</span></div>
+
+    {% elif kind == "login" %}
+    <div class="t-status asleep"><span>{{ login.status }}</span></div>
+    <div class="t-login"><h3>{{ login.heading }}</h3><p>{{ login.text }}</p></div>
+    <div class="t-loginrow">
+        <div class="t-qr">{{ login.qr | safe }}</div>
+        <div class="t-loginside">
+            <span class="l">{{ login.open }}</span>
+            <span class="t-url">{{ login.url }}</span>
+            <span class="t-hint">{{ login.hint }}</span>
         </div>
-        {% endfor %}
     </div>
+
     {% else %}
-    <div class="data-list">
-        {% for label, value in data.rows %}
-        <div class="data-list__item">
-            <span class="data-list__label">{{ label }}</span>
-            <span class="data-list__value">{{ value }}</span>
+    <div class="t-card {{ 't-dim' if card.dim else '' }} {{ card.cls }}">
+        {% if card.status %}
+        <div class="t-status {{ card.status.cls }}">
+            {% if card.status.icon %}<span class="ic"><i data-lucide="{{ card.status.icon }}"></i></span>
+            {% elif card.status.cls == 'driving' %}<span class="t-dot"></span>{% endif %}
+            <span>{{ card.status.text }}</span>
         </div>
-        {% endfor %}
+        {% endif %}
+        <div class="t-body">
+            <div class="t-hero">
+                <div class="t-pct">{{ card.hero.pct }}<small>%</small></div>
+                <div class="t-rngcol">
+                    {% if card.hero.range %}<div class="t-rng">{{ card.hero.range }}<small> {{ card.hero.unit }}</small></div>{% endif %}
+                    {% if card.hero.rate %}<span class="t-rate">{{ card.hero.rate }}</span>{% endif %}
+                </div>
+            </div>
+            <div class="t-led{% if card.led.limit %} has-lbl{% endif %}">
+                <div class="t-track">
+                    <div class="t-fillwrap" style="width: {{ card.led.fill }}%;"><div class="t-glow"></div><div class="t-fill"><i class="t-pulse"></i></div></div>
+                    {% if card.led.limit %}
+                    <i class="t-zone" style="left: {{ card.led.limit }}%;"></i><i class="t-tick" style="left: {{ card.led.limit }}%;"></i>
+                    {% endif %}
+                </div>
+                {% if card.led.limit %}<span class="t-limlbl" style="left: {{ card.led.limit }}%;">{{ card.led.label }}</span>{% endif %}
+            </div>
+            {% if card.low_message %}
+            <div class="t-low"><span class="ic"><i data-lucide="triangle-alert"></i></span><span>{{ card.low_message }}</span></div>
+            {% endif %}
+            {% if card.chips %}
+            <div class="t-chips">
+                {% for chip in card.chips %}
+                <span class="t-chip {{ chip.cls }}"><span class="ic"><i data-lucide="{{ chip.icon }}"></i></span>{{ chip.text }}</span>
+                {% endfor %}
+            </div>
+            {% endif %}
+            {% if card.stats %}
+            <div class="t-stats">
+                {% for stat in card.stats %}
+                <div class="t-stat"><span class="l">{{ stat.label }}</span><span class="v">{{ stat.value }}</span></div>
+                {% endfor %}
+            </div>
+            {% endif %}
+            {% if card.insurance %}
+            <div class="t-ins">
+                <div class="row"><span class="l">{{ card.insurance.label }}</span>
+                    <span class="val"><span class="v">{{ card.insurance.value }}</span><span class="of">{{ card.insurance.of }}</span></span></div>
+                <div class="t-led {{ card.insurance.cls }}"><div class="t-track">
+                    <div class="t-fillwrap" style="width: {{ card.insurance.fill }}%;"><div class="t-fill"></div></div>
+                    <i class="t-marker" style="left: {{ card.insurance.marker }}%;"></i>
+                </div></div>
+            </div>
+            {% endif %}
+            {% if card.side_stats or card.tires %}
+            <div class="t-bottom">
+                {% if card.side_stats %}
+                <div class="t-stack">
+                    {% for stat in card.side_stats %}
+                    <div class="t-stat"><span class="l">{{ stat.label }}</span><span class="v">{{ stat.value }}</span></div>
+                    {% endfor %}
+                </div>
+                {% endif %}
+                {% if card.tires %}
+                <div class="t-tirebox">
+                    <span class="l">{{ card.tires.label }}</span>
+                    <div class="t-tires">
+                        <span class="tv{{ ' low' if card.tires.low[0] }}">{{ card.tires.pressures[0] }}</span>
+                        <svg viewBox="0 0 60 110" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round">
+                            <rect x="14" y="4" width="32" height="102" rx="14"/>
+                            <path d="M19 34 Q30 27 41 34" opacity=".7"/><path d="M19 80 Q30 86 41 80" opacity=".7"/>
+                            <rect class="tw{{ ' low' if card.tires.low[0] }}" x="5" y="16" width="6" height="22" rx="2"/>
+                            <rect class="tw{{ ' low' if card.tires.low[1] }}" x="50" y="16" width="6" height="22" rx="2"/>
+                            <rect class="tw{{ ' low' if card.tires.low[2] }}" x="5" y="70" width="6" height="22" rx="2"/>
+                            <rect class="tw{{ ' low' if card.tires.low[3] }}" x="50" y="70" width="6" height="22" rx="2"/>
+                        </svg>
+                        <span class="tv{{ ' low' if card.tires.low[1] }}">{{ card.tires.pressures[1] }}</span>
+                        <span class="tv{{ ' low' if card.tires.low[2] }}">{{ card.tires.pressures[2] }}</span>
+                        <span class="tv{{ ' low' if card.tires.low[3] }}">{{ card.tires.pressures[3] }}</span>
+                    </div>
+                </div>
+                {% endif %}
+            </div>
+            {% endif %}
+        </div>
+        {% if card.footer.updated or card.footer.api %}
+        <div class="t-foot">
+            {% if card.footer.updated %}<span>{{ card.footer.updated }}</span>{% endif %}
+            {% if card.footer.api %}<span class="{{ 'err' if card.footer.api_error }}">{{ card.footer.api }}</span>{% endif %}
+        </div>
+        {% endif %}
     </div>
-    {% endif %}
-    {% endif %}
-    {% if since %}
-    <span class="since" data-since="{{ since }}" data-text="{{ translations.get('minutes_ago', '{n} min ago') }}"></span>
-    {% endif %}
-    {% if message %}
-    <div class="module-message"><i data-lucide="{{ icon }}"></i><span>{{ message }}</span></div>
     {% endif %}
 </div>
-
-<!-- ── Your own script ── it gets root (this module's part of the page) and runs again with every update -->
-<script>
-    const since = root.querySelector('.since');
-    function tick() {
-        clearTimeout(root._timer);  // the timer of the previous update
-        if (!since) return;
-        const minutes = Math.floor((Date.now() - Number(since.dataset.since)) / 60000);
-        since.textContent = since.dataset.text.replace('{n}', minutes);
-        // While a video plays on the mirror, change nothing more often than once a minute, on the minute
-        const playing = root.host.hasAttribute('data-video-is-playing');
-        root._timer = setTimeout(tick, playing ? 60000 - Date.now() % 60000 : 30000);
-    }
-    tick();
-    removeEventListener('mirrordash:video_is_playing', root._onVideo);
-    addEventListener('mirrordash:video_is_playing', root._onVideo = tick);
-</script>

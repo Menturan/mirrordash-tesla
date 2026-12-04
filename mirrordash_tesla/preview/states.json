@@ -1,0 +1,136 @@
+[
+  {
+    "entity_id": "binary_sensor.my_tesla_status",
+    "state": "on",
+    "attributes": {},
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_battery_level",
+    "state": "68",
+    "attributes": {
+      "unit_of_measurement": "%"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_battery_range",
+    "state": "312",
+    "attributes": {
+      "unit_of_measurement": "km"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "number.my_tesla_charge_limit",
+    "state": "90",
+    "attributes": {
+      "unit_of_measurement": "%"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_charging",
+    "state": "charging",
+    "attributes": {},
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_charger_power",
+    "state": "7.2",
+    "attributes": {
+      "unit_of_measurement": "kW"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_charge_rate",
+    "state": "38",
+    "attributes": {
+      "unit_of_measurement": "km/h"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_odometer",
+    "state": "18420",
+    "attributes": {
+      "unit_of_measurement": "km"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "lock.my_tesla_lock",
+    "state": "locked",
+    "attributes": {},
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "switch.my_tesla_sentry_mode",
+    "state": "on",
+    "attributes": {},
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "climate.my_tesla_climate",
+    "state": "off",
+    "attributes": {},
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_inside_temperature",
+    "state": "21",
+    "attributes": {
+      "unit_of_measurement": "°C"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_outside_temperature",
+    "state": "4",
+    "attributes": {
+      "unit_of_measurement": "°C"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "update.my_tesla_update",
+    "state": "off",
+    "attributes": {
+      "installed_version": "2025.20.7"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_tire_pressure_front_left",
+    "state": "2.9",
+    "attributes": {
+      "unit_of_measurement": "bar"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_tire_pressure_front_right",
+    "state": "2.9",
+    "attributes": {
+      "unit_of_measurement": "bar"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_tire_pressure_rear_left",
+    "state": "2.4",
+    "attributes": {
+      "unit_of_measurement": "bar"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  },
+  {
+    "entity_id": "sensor.my_tesla_tire_pressure_rear_right",
+    "state": "2.9",
+    "attributes": {
+      "unit_of_measurement": "bar"
+    },
+    "last_updated": "2026-11-02T14:02:00+00:00"
+  }
+]

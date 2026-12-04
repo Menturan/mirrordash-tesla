@@ -1,6 +1,9 @@
 {
   "captured": "2026-11-02",
   "answers": {
-    "api.example.com/v1/current": "current.json"
+    "fleet-auth.prd.vn.cloud.tesla.com/oauth2/v3/token": "token.json",
+    "fleet-api.prd.*.vn.cloud.tesla.com/api/1/vehicles": "vehicles.json",
+    "fleet-api.prd.*.vn.cloud.tesla.com/api/1/vehicles/*/vehicle_data": "vehicle_data.json",
+    "*/api/states": "states.json"
   }
 }

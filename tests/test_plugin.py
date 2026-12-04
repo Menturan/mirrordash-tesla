@@ -1,182 +1,501 @@
+"""The module end to end: settings in, what the template gets out. The clock is fake (2026-06-10 10:30 UTC,
+12:30 in Stockholm: mid-month, mid-day); nothing here depends on the real time."""
+
 import json
-from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from fastapi import HTTPException
 
 from mirrordash_tesla import plugin
-from mirrordash_tesla.plugin import TeslaModule
+from mirrordash_tesla.plugin import TeslaModule, merge_asleep, pick_vehicle
+from mirrordash_tesla.vehicle import Activity, Tires, VehicleState
 
-# Each test is marked with the part of plugin.py it checks: delete it with that part.
-
-
-class Answer(tuple):
-    """What the mirror's fetch_json gives: (data, error), and .fetched_at, when the data was downloaded."""
-    fetched_at = datetime(2026, 1, 1, 9, 30)
+from .fleet_helpers import NOW, Answer
+from .tesla_fakes import DOMAIN, FakeTesla, make_module, subdir
 
 
-SCHEMA = json.loads((Path(plugin.__file__).parent / "config_schema.json").read_text())
-# What the mirror hands a module for the settings never saved: their defaults (a lan-url's is only a hint)
-DEFAULTS = {key: "" if prop.get("format") == "lan-url" else prop["default"]
-            for key, prop in SCHEMA["properties"].items() if "default" in prop}
+@pytest.fixture(autouse=True)
+def fixed_address(monkeypatch):
+    monkeypatch.setattr(plugin, "mirror_address", lambda: "192.168.1.50")
 
 
-def make_module(tmp_path=None, **settings):
-    """The module as the mirror sets it up, with the mirror's helpers replaced by fakes."""
-    config = {**DEFAULTS, "api_key": "my-key", "location": "Oslo", **settings}
-    if tmp_path:
-        config["data_dir"] = str(tmp_path)
-    module = TeslaModule(config)
-    module.render_template = MagicMock(side_effect=lambda name, **context: context)  # returns what the template gets
-    module.translate = lambda key, default=None: default
-    module.fetch_json = AsyncMock(return_value=Answer(({"value": 21, "min": 18, "max": 24}, None)))
-    module.fetch = AsyncMock(return_value=(b"door closed\n", None))
-    module.gpio = AsyncMock(return_value=MagicMock())  # the lines it hands out: .set(pin, value), .get(pin)
-    module.expose = AsyncMock()  # Home Assistant (MQTT)
+# ── Setting up and logging in ──
+@pytest.mark.asyncio
+async def test_unconfigured_fleet_says_what_to_set_up_and_calls_nothing(tmp_path):
+    module = make_module(tmp_path, client_id="", logged_in=False)
+    shown = await module.render()
+    assert shown["kind"] == "message" and "client ID" in shown["message"]["text"]
+    assert module.tesla.calls == []
+
+
+@pytest.mark.asyncio
+async def test_not_logged_in_shows_the_login_address_and_its_qr_code(tmp_path):
+    module = make_module(tmp_path, logged_in=False)
+    shown = await module.render()
+    assert shown["kind"] == "login"
+    assert shown["login"]["url"] == "http://192.168.1.50/api/modules/tesla/login"
+    assert shown["login"]["qr"].startswith("<svg")
+    assert module.tesla.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_login_route_redirects_to_tesla_with_the_mirrors_callback_in_the_state(tmp_path):
+    module = make_module(tmp_path, logged_in=False)
+    response = await module.login()
+    location = urlsplit(response.headers["location"])
+    query = parse_qs(location.query)
+    assert location.netloc == "auth.tesla.com" and query["client_id"] == ["id"]
+    assert query["redirect_uri"] == [f"https://{DOMAIN}/callback"]
+    from mirrordash_tesla.fleet.auth import parse_state
+    assert parse_state(query["state"][0])[0] == "http://192.168.1.50/api/modules/tesla/callback"
+
+
+@pytest.mark.asyncio
+async def test_the_callback_logs_in_and_registers_the_partner(tmp_path):
+    module = make_module(tmp_path, logged_in=False, registered=False)
+    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
+    response = await module.callback(code="the-code", state=state)
+    assert module.auth.logged_in
+    assert module.partner.registered(DOMAIN)
+    assert "Logged in to Tesla." in response.body.decode()
+    assert any(url.endswith("/partner_accounts") for url, _ in module.tesla.calls)
+    assert module.changed.is_set()
+    assert "the-code" not in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_a_callback_with_the_wrong_state_does_not_log_in(tmp_path):
+    module = make_module(tmp_path, logged_in=False)
+    await module.login()
+    response = await module.callback(code="the-code", state="bogus")
+    assert not module.auth.logged_in
+    assert "did not work" in response.body.decode()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_partner_registration_is_shown_on_the_callback_page_and_the_card(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = make_module(tmp_path, tesla, logged_in=False, registered=False)
+    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
+    response = await module.callback(code="c", state=state)
+    assert "registering your app failed" in response.body.decode()
+    shown = await module.render()
+    assert shown["kind"] == "message" and "refused the registration" in shown["message"]["text"]
+    calls = len(tesla.calls)
+    await module.render()  # not retried at every render
+    assert len(tesla.calls) == calls
+
+
+@pytest.mark.asyncio
+async def test_pasting_the_code_in_the_settings_logs_in(tmp_path):
+    module = make_module(tmp_path, logged_in=False, auth_response="the-code")
+    shown = await module.render()
+    assert module.auth.logged_in and shown["kind"] == "data"
+    token_calls = [kw["data"] for url, kw in module.tesla.calls if url.endswith("/token")]
+    assert token_calls[0]["code"] == "the-code"
+
+
+# ── Polling, pacing and the budget ──
+@pytest.mark.asyncio
+async def test_polling_is_paced_and_every_billable_request_counts(tmp_path):
+    module = make_module(tmp_path)
+    shown = await module.render()
+    assert shown["kind"] == "data" and shown["card"]["hero"]["pct"] == "68"
+    assert len(module.tesla.fleet_calls()) == 2  # the list and vehicle_data
+    assert module.budget.used == 2
+    await module.render()
+    module.the_clock.advance(60)  # a charging car is asked every 120 s
+    await module.render()
+    assert len(module.tesla.fleet_calls()) == 2 and module.budget.used == 2
+    module.the_clock.advance(61)
+    await module.render()
+    assert len(module.tesla.fleet_calls()) == 4 and module.budget.used == 4
+
+
+@pytest.mark.asyncio
+async def test_a_sleeping_car_is_never_asked_for_data_and_keeps_its_last_values(tmp_path):
+    module = make_module(tmp_path)
+    await module.render()
+    module.tesla.vehicles[0]["state"] = "asleep"
+    module.the_clock.advance(121)
+    before = len(module.tesla.calls)
+    shown = await module.render()
+    assert module.tesla.calls[before:] and not any(url.endswith("/vehicle_data") for url, _ in module.tesla.calls[before:])
+    card = shown["card"]
+    assert card["status"]["text"] == "Asleep since 12:32" and card["dim"]
+    assert card["hero"]["pct"] == "68" and card["tires"]["pressures"] == ["2,9", "2,9", "2,4", "2,9"]
+    assert card["stats"] == [] or all(s["label"] != "Power" for s in card["stats"])  # charging figures are not kept
+
+
+def test_merge_keeps_the_previous_value_for_what_a_sleeping_car_leaves_out():
+    previous = VehicleState(activity=Activity.PARKED, battery_level=60, range_km=200, odometer_km=5000,
+                            tires=Tires(2.9, None, 2.4, 2.9), open_parts=("doors",), minutes_to_full=30)
+    new = VehicleState(activity=Activity.ASLEEP, battery_level=None, odometer_km=5100, tires=Tires(None, 2.8, None, None))
+    merged = merge_asleep(new, previous)
+    assert (merged.battery_level, merged.range_km, merged.odometer_km) == (60, 200, 5100)
+    assert merged.tires == Tires(2.9, 2.8, 2.4, 2.9) and merged.open_parts == ("doors",)
+    assert merged.minutes_to_full is None
+    awake = VehicleState(activity=Activity.PARKED)
+    assert merge_asleep(awake, previous) is awake
+
+
+@pytest.mark.asyncio
+async def test_a_used_up_budget_shows_the_last_values_and_calls_nothing(tmp_path):
+    module = make_module(tmp_path, monthly_requests=2)
+    await module.render()
+    assert module.budget.exhausted
+    calls = len(module.tesla.calls)
+    module.the_clock.advance(3600)
+    shown = await module.render()
+    assert len(module.tesla.calls) == calls
+    card = shown["card"]
+    assert card["status"] == {"text": "Monthly budget used up – showing the last known values",
+                              "icon": "triangle-alert", "cls": "err"}
+    assert card["hero"]["pct"] == "68" and card["dim"] and card["footer"]["api_error"]
+    assert card["hero"]["rate"] is None and all(s["label"] not in ("Power", "Full") for s in card["stats"])
+    assert card["footer"]["api"] == "API 2/2"
+
+
+@pytest.mark.asyncio
+async def test_a_used_up_budget_without_any_values_is_a_message(tmp_path):
+    (tmp_path / "budget.json").write_text(json.dumps({"month": "2026-06", "used": 10}))
+    module = make_module(tmp_path, monthly_requests=10)
+    shown = await module.render()
+    assert shown["kind"] == "message" and "budget" in shown["message"]["text"]
+    assert module.tesla.calls == []
+
+
+@pytest.mark.asyncio
+async def test_one_401_while_logged_in_is_not_a_login_card(tmp_path):
+    module = make_module(tmp_path)
+    await module.render()
+    module.tesla.errors["/api/1/vehicles"] = "rejected"
+    module.the_clock.advance(121)
+    shown = await module.render()
+    assert module.auth.logged_in
+    assert shown["kind"] == "data" and shown["card"]["status"]["text"].startswith("Can't reach Tesla")
+    assert shown["card"]["hero"]["pct"] == "68"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_refresh_token_asks_for_a_new_login(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/token"] = "http 400"
+    module = make_module(tmp_path, tesla)
+    shown = await module.render()
+    assert shown["kind"] == "login" and not module.auth.logged_in
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_poll_without_values_is_a_message(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/api/1/vehicles"] = "offline"
+    module = make_module(tmp_path, tesla)
+    shown = await module.render()
+    assert shown["kind"] == "message" and "Can't reach Tesla" in shown["message"]["text"]
+    assert module.budget.used == 0  # no answer is not billed
+
+
+@pytest.mark.asyncio
+async def test_the_car_is_picked_by_vin_or_name_and_a_missing_one_is_said(tmp_path):
+    vehicles = [{"id": 1, "vin": "VIN1", "display_name": "Alpha", "state": "online"},
+                {"id": 2, "vin": "VIN2", "display_name": "Beta", "state": "online"}]
+    assert pick_vehicle(vehicles, "")["id"] == 1
+    assert pick_vehicle(vehicles, " beta ")["id"] == 2 and pick_vehicle(vehicles, "vin2")["id"] == 2
+    assert pick_vehicle(vehicles, "gamma") is None
+    tesla = FakeTesla()
+    tesla.vehicles = vehicles
+    module = make_module(tmp_path, tesla, vehicle="Gamma")
+    shown = await module.render()
+    assert shown["kind"] == "message" and "Gamma" in shown["message"]["text"]
+    assert not any(url.endswith("/vehicle_data") for url, _ in tesla.calls)
+    module = make_module(subdir(tmp_path, "b"), tesla, vehicle="BETA")
+    await module.render()
+    assert any("/vehicles/2/vehicle_data" in url for url, _ in tesla.calls)
+
+
+# ── Saving ──
+@pytest.mark.asyncio
+async def test_the_state_and_the_poll_time_survive_a_restart(tmp_path):
+    first = make_module(tmp_path)
+    await first.render()
+    second = make_module(tmp_path, clock=first.the_clock, logged_in=False, registered=False)
+    assert second.state.battery_level == 68 and second.state.activity is Activity.CHARGING
+    assert second.state.updated_at == NOW and second.next_poll_at == first.next_poll_at
+    shown = await second.render()
+    assert shown["card"]["hero"]["pct"] == "68"
+    assert second.tesla.fleet_calls() == []  # not due yet: a restart makes no call
+
+
+@pytest.mark.asyncio
+async def test_the_asleep_since_time_is_saved_as_text(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.vehicles[0]["state"] = "asleep"
+    await module.render()
+    saved = json.loads((tmp_path / "state.json").read_text())
+    assert saved["state"]["asleep_since"] == NOW.isoformat() and saved["state"]["activity"] == "asleep"
+    assert make_module(tmp_path, logged_in=False).state.asleep_since == NOW
+
+
+# ── What the card shows ──
+@pytest.mark.asyncio
+async def test_the_charging_card_in_swedish_formats(tmp_path):
+    module = make_module(tmp_path)
+    card = (await module.render())["card"]
+    assert card["status"] == {"text": "Charging · 7,2 kW · full 14:40", "icon": "zap", "cls": "is-charging"}
+    assert card["hero"] == {"pct": "68", "range": "312", "unit": "km", "rate": "+ 38 km/h"}
+    assert card["led"] == {"fill": 68, "limit": 90, "label": "Limit 90 %"}
+    assert [(c["icon"], c["text"]) for c in card["chips"]] == [("lock", "Locked"), ("eye", "Sentry on"), ("fan", "Climate off")]
+    assert card["stats"] == [{"label": "Power", "value": "7,2 kW"}, {"label": "Full", "value": "14:40"},
+                             {"label": "Inside", "value": "21 °"}, {"label": "Outside", "value": "4 °"}]
+    assert card["tires"]["low"] == [False, False, True, False]
+    assert [s["label"] for s in card["side_stats"]] == ["Odometer"]  # software is off by default
+    assert card["footer"] == {"updated": "Last updated 12:30", "api": "API 2/4\u202f500",
+                              "api_error": False}
+
+
+@pytest.mark.asyncio
+async def test_the_time_of_full_charge_follows_the_12_hour_setting(tmp_path):
+    module = make_module(tmp_path, globals={"language": "en", "timezone": "Europe/Stockholm", "time_format": "12h"})
+    card = (await module.render())["card"]
+    assert card["status"]["text"].endswith("full 2:40 PM")
+    assert card["footer"]["updated"] == "Last updated 12:30 PM" and card["footer"]["api"] == "API 2/4,500"
+
+
+@pytest.mark.asyncio
+async def test_only_the_chosen_fields_are_shown(tmp_path):
+    module = make_module(tmp_path, fields=["status_line"])
+    card = (await module.render())["card"]
+    assert card["status"]["text"].startswith("Charging")
+    assert card["chips"] == [] and card["stats"] == [] and card["side_stats"] == []
+    assert card["tires"] is None and card["insurance"] is None
+    assert card["led"]["limit"] is None and card["hero"]["rate"] is None
+    module = make_module(subdir(tmp_path, "x"), fields=["software", "open_parts"])
+    module.tesla.data["response"]["vehicle_state"]["df"] = 1
+    card = (await module.render())["card"]
+    assert card["status"] is None
+    assert card["side_stats"] == [{"label": "Software", "value": "2025.20.7"}]
+    assert card["chips"] == [{"icon": "triangle-alert", "text": "Open: doors", "cls": "warn"}]
+
+
+@pytest.mark.asyncio
+async def test_parked_driving_and_low_battery(tmp_path):
+    module = make_module(tmp_path)
+    module.tesla.data["response"]["charge_state"].update(charging_state="Disconnected", battery_level=14)
+    card = (await module.render())["card"]
+    assert card["status"]["text"] == "Parked · Locked" and card["low_message"] == "Low battery"
+    assert card["cls"] == "is-low" and card["hero"]["rate"] is None
+    module = make_module(subdir(tmp_path, "d"))
+    module.tesla.data["response"]["drive_state"]["shift_state"] = "D"
+    card = (await module.render())["card"]
+    assert card["status"] == {"text": "Driving", "icon": None, "cls": "driving"} and card["low_message"] is None
+
+
+@pytest.mark.asyncio
+async def test_distances_in_mil_end_to_end(tmp_path):
+    module = make_module(tmp_path, unit="mil", insurance_start="2026-01-01", insurance_odometer=1000,
+                         insurance_allowed=1500)
+    assert module.insurance_odometer == 10000 and module.insurance_allowed == 15000
+    card = (await module.render())["card"]
+    assert card["hero"]["range"] == "31" and card["hero"]["unit"] == "mil" and card["hero"]["rate"] == "+ 3,8 mil/h"
+    assert card["side_stats"][0]["value"] == "1\u202f842 mil"
+    assert card["side_stats"][0]["value"].endswith(" mil")
+    assert card["insurance"]["of"] == "of 1 500"
+
+
+@pytest.mark.asyncio
+async def test_the_mirrors_distance_unit_is_followed_by_default(tmp_path):
+    module = make_module(tmp_path, globals={"language": "en", "timezone": "UTC", "distance_unit": "miles"})
+    card = (await module.render())["card"]
+    assert card["hero"]["range"] == "194" and card["hero"]["unit"] == "mi"
+
+
+@pytest.mark.asyncio
+async def test_insurance_ahead_of_plan_sets_the_flag_and_over_the_allowance_says_so(tmp_path):
+    odometer_km = 11445.0 * 1.609344  # what the fake car reports: 18 420 km
+    module = make_module(tmp_path, insurance_start="2026-01-01", insurance_odometer=17000, insurance_allowed=1000)
+    insurance = (await module.render())["card"]["insurance"]
+    assert insurance["ahead"] and insurance["cls"] == "is-warnline"
+    assert insurance["fill"] == 100 and insurance["value"] == "419 km over"
+    module = make_module(subdir(tmp_path, "ok"), insurance_start="2026-01-01",
+                         insurance_odometer=round(odometer_km) - 1500, insurance_allowed=15000)
+    insurance = (await module.render())["card"]["insurance"]
+    assert not insurance["ahead"] and insurance["cls"] == "is-ins" and insurance["value"].endswith(" left")
+    assert 0 < insurance["fill"] < 20 and insurance["marker"] == pytest.approx(160 / 365 * 100, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_no_insurance_row_without_settings(tmp_path):
+    assert (await make_module(tmp_path).render())["card"]["insurance"] is None
+
+
+# ── Home Assistant ──
+def ha_states(prefix="my_tesla", battery="68", charging="charging"):
+    def e(entity_id, state, **attrs):
+        return {"entity_id": entity_id, "state": state, "attributes": attrs, "last_updated": "2026-06-10T10:20:00+00:00"}
+    return [e(f"binary_sensor.{prefix}_status", "on"), e(f"sensor.{prefix}_battery_level", battery, unit_of_measurement="%"),
+            e(f"sensor.{prefix}_battery_range", "312", unit_of_measurement="km"),
+            e(f"sensor.{prefix}_charging", charging), e(f"sensor.{prefix}_charger_power", "7.2", unit_of_measurement="kW"),
+            e(f"lock.{prefix}_lock", "locked")]
+
+
+def ha_module(tmp_path, states, error=None, **settings):
+    module = make_module(tmp_path, source="hass", url="http://ha:8123", token="t", prefix="my_tesla", **settings)
+    module.fetch_json = MagicMock(side_effect=None)
+    calls = []
+
+    async def fetch(url, **kwargs):
+        calls.append((url, kwargs))
+        return Answer(states, error)
+    module.fetch_json = fetch
+    module.ha_calls = calls
     return module
 
 
-# ── Fetching data ──
-
 @pytest.mark.asyncio
-async def test_without_a_key_it_shows_example_data_and_asks_for_one():
-    module = make_module(api_key="")
+async def test_home_assistant_happy_path(tmp_path):
+    module = ha_module(tmp_path, ha_states())
     shown = await module.render()
-    assert shown["data"]["value"] == 21
-    assert "Example data" in shown["message"] and "API key" in shown["message"]
-    module.fetch_json.assert_not_called()
+    card = shown["card"]
+    assert module.ha_calls[0][0] == "http://ha:8123/api/states"
+    assert card["hero"]["pct"] == "68" and card["status"]["text"].startswith("Charging · 7,2 kW")
+    assert card["footer"]["api"] is None  # the API budget is a Fleet matter
 
 
 @pytest.mark.asyncio
-async def test_shows_the_answer_and_sends_the_key_in_a_header():
-    module = make_module()
+async def test_home_assistant_without_a_matching_prefix_suggests_the_candidates(tmp_path):
+    module = ha_module(tmp_path, ha_states(prefix="other_car"))
     shown = await module.render()
-    assert shown["data"] == {"value": 21, "rows": [("Min", 18), ("Max", 24)]}
-    assert shown["message"] is None and shown["since"]
-    assert module.fetch_json.call_args.kwargs["headers"] == {"Authorization": "Bearer my-key"}
-    assert module.fetch_json.call_args.kwargs["params"] == {"q": "Oslo"}
+    assert shown["kind"] == "message"
+    assert "my_tesla" in shown["message"]["text"] and "other_car" in shown["message"]["text"]
 
 
 @pytest.mark.asyncio
-async def test_a_failed_update_keeps_the_last_answer_and_says_so():
-    module = make_module()
+async def test_home_assistant_problems_keep_the_last_values(tmp_path):
+    module = ha_module(tmp_path, ha_states())
     await module.render()
-    module.fetch_json.return_value = Answer(({"value": 21}, "offline"))  # fetch_json hands back the last answer
+
+    async def rejected(url, **kwargs):
+        return Answer(None, "rejected")
+    module.fetch_json = rejected
     shown = await module.render()
-    assert shown["data"]["value"] == 21
-    assert "Last updated 09:30" in shown["message"]  # when the data was downloaded, not now
+    assert shown["card"]["status"]["text"].startswith("Home Assistant rejected") and shown["card"]["hero"]["pct"] == "68"
 
 
 @pytest.mark.asyncio
-async def test_a_rejected_key_says_so():
-    module = make_module()
-    module.fetch_json.return_value = Answer((None, "rejected"))
+async def test_home_assistant_asleep_keeps_the_last_values(tmp_path):
+    module = ha_module(tmp_path, ha_states())
+    await module.render()
+
+    async def asleep(url, **kwargs):
+        return Answer(ha_states(battery="unavailable") + [{"entity_id": "binary_sensor.my_tesla_status", "state": "off",
+                                                           "attributes": {}, "last_updated": "2026-06-10T10:25:00+00:00"}])
+    module.fetch_json = asleep
+    card = (await module.render())["card"]
+    assert card["hero"]["pct"] == "68" and card["status"]["text"].startswith("Asleep since") and card["dim"]
+
+
+@pytest.mark.asyncio
+async def test_home_assistant_unconfigured(tmp_path):
+    module = make_module(tmp_path, source="hass")
+    assert (await module.render())["kind"] == "message"
+
+
+# ── Preview ──
+PREVIEW = Path(plugin.__file__).parent / "preview"
+
+
+def preview_fetch(calls):
+    """What the mirror's preview does: answer from preview/fixtures.json by host and path pattern."""
+    from fnmatch import fnmatchcase
+    fixtures = json.loads((PREVIEW / "fixtures.json").read_text())["answers"]
+
+    async def fetch(url, **kwargs):
+        calls.append(url)
+        parts = urlsplit(url)
+        for pattern, name in fixtures.items():
+            if fnmatchcase(parts.netloc + parts.path, pattern):
+                return Answer(json.loads((PREVIEW / name).read_text()))
+        return Answer(None, "offline")
+    return fetch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [{}, {"source": "hass", "prefix": "typed_wrongly"}])
+async def test_the_preview_draws_from_the_sample_answers_without_login_or_settings(tmp_path, settings):
+    calls = []
+    module = make_module(tmp_path, logged_in=False, registered=False, preview=True, client_id="", client_secret="",
+                         domain="", **settings)
+    module.fetch_json = preview_fetch(calls)
     shown = await module.render()
-    assert shown["data"] is None
-    assert "rejected" in shown["message"]
+    assert shown["kind"] == "data" and calls
+    card = shown["card"]
+    assert card["hero"]["pct"] == "68" and card["status"]["cls"] == "is-charging"
+    assert card["tires"]["low"] == [False, False, True, False]
+    assert not any("partner_accounts" in url for url in calls)
 
 
-# ── Global settings ──
+# ── The real template ──
+@pytest.fixture
+def draw(tmp_path):
+    from jinja2 import Environment, FileSystemLoader, select_autoescape
+    env = Environment(loader=FileSystemLoader(Path(plugin.__file__).parent / "templates"),
+                      autoescape=select_autoescape(["html"]))
+    translations = json.loads((Path(plugin.__file__).parent / "translations" / "sv.json").read_text())
 
-def test_times_follow_the_mirrors_time_format():
-    module = make_module(globals={"time_format": "12h"})
-    assert module.clock(datetime(2026, 1, 1, 15, 5)) == "03:05 PM"
-
-
-# ── A device at home ──
-
-@pytest.mark.asyncio
-async def test_shows_what_the_device_at_home_answers():
-    module = make_module(device_url="http://192.168.1.20/status")
-    shown = await module.render()
-    assert ("At home", "door closed") in shown["data"]["rows"]
-    module.fetch.assert_called_once_with("http://192.168.1.20/status")
-
-
-# ── Your own web address ── and ── Saving files ──
-
-@pytest.mark.asyncio
-async def test_a_sent_value_needs_the_token_and_is_kept_across_a_restart(tmp_path):
-    module = make_module(tmp_path, token="s3cret")
-    for token in ("", "wrong"):
-        with pytest.raises(HTTPException):
-            await module.on_value({"value": 12}, x_token=token)
-    assert await module.on_value({"value": 12}, x_token="s3cret") == {"ok": True}
-
-    restarted = make_module(tmp_path, token="s3cret")  # a new copy reads data_dir again
-    assert ("Sent", "12") in (await restarted.render())["data"]["rows"]
+    def make(**settings):
+        module = make_module(tmp_path, **settings)
+        module.translate = lambda key, default=None: translations.get(key, default)
+        module.render_template = lambda name, **context: env.get_template(name).render(
+            translations=translations, show_header=True, heading="", **context)
+        return module
+    return make
 
 
 @pytest.mark.asyncio
-async def test_with_no_token_set_nobody_can_send():
-    with pytest.raises(HTTPException):
-        await make_module().on_value({"value": 12}, x_token="")
+async def test_the_real_template_draws_the_charging_card(draw):
+    module = draw(insurance_start="2026-01-01", insurance_odometer=18000, insurance_allowed=15000,
+                  fields=["status_line", "charge_limit", "rate", "power", "time_to_full", "locked", "sentry",
+                          "climate", "inside_temp", "outside_temp", "insurance", "tires", "odometer", "software"])
+    html = await module.render()
+    for text in ("Min bil", "Laddar · 7,2 kW · fullt 14:40", "68", "312", "Gräns 90 %", "Låst", "Sentry på",
+                 "Klimat av", "Effekt", "Försäkring", "kvar", "Däcktryck (bar)", "2,4", "2025.20.7",
+                 "Senast uppdaterad 12:30", 'data-lucide="zap"', 'class="tw low"', "t-pulse"):
+        assert text in html, text
+    assert "<script" not in html
 
-
-# ── Messages ──
 
 @pytest.mark.asyncio
-async def test_subscribes_to_the_button_and_publishes_its_value():
-    bus = MagicMock()
-    module = make_module(event_bus=bus)
-    bus.subscribe.assert_called_once_with("hardware.button", module.on_button)
+async def test_the_real_template_draws_login_message_and_stale_cards(draw, tmp_path):
+    html = await draw(logged_in=False).render()
+    assert "Logga in" in html and "<svg" in html and "/api/modules/tesla/login" in html and "<script" not in html
+    html = await draw(client_id="", logged_in=False).render()
+    assert "klient-ID" in html and "module-message" in html
+    module = draw(monthly_requests=2)
     await module.render()
-    bus.publish.assert_called_once_with(f"{module.name}.value", 21, public=True)
-
-
-# ── GPIO pins of your own ──
-
-@pytest.mark.asyncio
-async def test_a_double_press_switches_the_relay():
-    module = make_module(relay_pin=27)
-    await module.take_relay()
-    module.gpio.assert_called_once_with([27], output=True)
-    await module.on_button({"press": "single"})
-    await module.on_button({"press": "double"})
-    module.relay.set.assert_called_once_with(27, 1)
-    assert ("Relay", "On") in (await module.render())["data"]["rows"]
+    module.the_clock.advance(3600)
+    html = await module.render()
+    assert "Månadsbudget slut" in html and "t-dim" in html and 'class="err"' in html
 
 
 @pytest.mark.asyncio
-async def test_a_pin_it_cant_have_says_why():
-    module = make_module(relay_pin=2)
-    module.gpio.side_effect = RuntimeError("No GPIO 2: the I²C sensor uses it")
-    await module.take_relay()
-    assert (await module.render())["message"] == "No GPIO 2: the I²C sensor uses it"
+async def test_the_real_template_leaves_out_what_is_not_shown(draw):
+    html = await draw(fields=["status_line"]).render()
+    body = html.split("</style>")[1]
+    for gone in ("t-chips", "t-stats", "t-ins", "t-tirebox", "t-zone", "t-rate", "t-low"):
+        assert gone not in body, gone
+    assert "t-status" in body and "t-pct" in body
 
-
-# ── Home Assistant (MQTT) ──
 
 @pytest.mark.asyncio
-async def test_home_assistant_sees_the_value_and_the_relay():
-    module = make_module(relay_pin=27)
-    await module.take_relay()
+async def test_a_charge_above_the_limit_fills_the_line_to_the_real_level(tmp_path):
+    from dataclasses import replace
+    module = make_module(tmp_path)
     await module.render()
-    module.expose.assert_any_await("relay", False)
-    module.expose.assert_any_await("value", 21)
-
-
-@pytest.mark.asyncio
-async def test_home_assistant_switches_the_relay_and_asks_for_an_update():
-    module = make_module(relay_pin=27)
-    await module.take_relay()
-    await module.on_control("relay", True)  # what the mirror sends: checked against config_schema.json's "exposes"
-    module.relay.set.assert_called_once_with(27, 1)
-    module.expose.assert_awaited_with("relay", True)
-    module.changed.clear()
-    await module.on_control("update", None)
-    assert module.changed.is_set()
-    await module.render()  # what the mirror does next: Update now calls even with a young answer
-    assert module.fetch_json.call_args.kwargs["max_age"] == 0
-    await module.render()
-    assert module.fetch_json.call_args.kwargs["max_age"] is None
-
-
-@pytest.mark.asyncio
-async def test_a_mirror_before_mqtt_has_no_expose_and_nothing_breaks():
-    module = make_module(relay_pin=27)
-    del module.expose
-    await module.take_relay()
-    await module.render()
+    module.state = replace(module.state, battery_level=95, charge_limit=90)
+    card = module.data_card()
+    assert card["card"]["led"]["fill"] == 95

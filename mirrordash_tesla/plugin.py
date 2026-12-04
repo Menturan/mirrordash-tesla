@@ -1,212 +1,453 @@
 import asyncio
-import hmac
-import json
+import html
 import logging
-import os
-from datetime import datetime
+import socket
+import tempfile
+from dataclasses import fields as dataclass_fields
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Header, HTTPException  # on the mirror already: not in pyproject's dependencies
+import segno
+from fastapi import APIRouter  # on the mirror already: not in pyproject's dependencies
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from .budget import Budget
+from .fields import DEFAULTS
+from .fleet.auth import AUDIENCE_EU, AUDIENCE_NA, LOGIN_NEEDED, TeslaAuth, now_utc
+from .fleet.partner import PartnerRegistration
+from .fleet.source import TeslaSource
+from .hass.source import fetch_state
+from .insurance import InsuranceStore, insurance_status
+from .state_store import StateStore
+from .units import KM_PER_MIL, KM_PER_MILE, _number, convert_km, format_distance, format_rate, resolve_unit, unit_label
+from .vehicle import Activity, Tires, VehicleState
 
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
-# Every part of this module is marked "── <part> ──". Delete the parts you don't need: the README says which
-# settings (config_schema.json), texts (translations/) and tests (tests/test_plugin.py) go with each.
-
-# ── Fetching data ── change these for your API ─────────────────────────────────────────────────────────
-URL = "https://api.example.com/v1/current"  # the address to fetch; the Location setting is added as ?q=…
-
-
-def parse(data: dict) -> dict:
-    """Turn the API's JSON answer into what templates/widget.html shows: a big value and some rows."""
-    return {
-        "value": data.get("value", "–"),
-        "rows": [("Min", data.get("min", "–")), ("Max", data.get("max", "–"))],
-    }
+LOW_BATTERY = 20  # % below which the card warns
+LOW_PRESSURE_BAR = 2.5  # a tyre below this is drawn in the error colour
+PROBLEM_RETRY = Activity.PARKED  # after a failed poll: wait as long as for a parked car (pacing-aware)
+PARTNER_RETRY_SECONDS = 600  # a failed partner registration is tried again this often, not at every render
+PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
+CHARGING_FIGURES = ("charging_power_kw", "charge_rate_km_per_h", "minutes_to_full")
+OPEN_PARTS = ("doors", "windows", "trunk", "frunk")
 
 
-# Shown, marked as example data, until an API key is set: an answer like the API's, so you see the design at once
-EXAMPLE = {"value": 21, "min": 18, "max": 24}
+def mirror_address() -> str:
+    """The mirror's address on the home network, for the phone that scans the login code: not every phone finds
+    mirrordash.local. Connecting a UDP socket sends nothing, it only picks the way out (and so the address)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 80))  # TEST-NET-1: never reached, any address outside works
+            return s.getsockname()[0]
+        except OSError:
+            return "mirrordash.local"  # no network yet
 
-# What to say when fetching fails: fetch_json's error -> (translation key, English text)
-ERRORS = {
-    "rejected": ("key_rejected", "The API key was rejected. Check it in the module's settings."),
-    "offline": ("offline", "Can't reach the service."),
-}
-# ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def qr_svg(text: str) -> str:
+    """A QR code as an inline SVG that scales with its box, dark on light: every phone's camera reads that."""
+    return segno.make(text, error="m").svg_inline(dark="#000", light="#fff", border=2, omitsize=True)
+
+
+def to_km(value: float, unit: str) -> float:
+    """The inverse of units.convert_km: what the owner typed in the card's unit, as kilometres."""
+    return value * {"miles": KM_PER_MILE, "mil": KM_PER_MIL}.get(unit, 1.0)
+
+
+def merge_asleep(new: VehicleState, previous: VehicleState | None) -> VehicleState:
+    """A sleeping car keeps its last known values: whatever the source left empty comes from the previous state
+    (Home Assistant marks values unavailable while the car sleeps). Charging figures are never carried over."""
+    if previous is None or new.activity != Activity.ASLEEP:
+        return new
+    values = {f.name: getattr(previous, f.name) for f in dataclass_fields(VehicleState)
+              if getattr(new, f.name) is None
+              and f.name not in ("tires", "asleep_since", "open_parts", *CHARGING_FIGURES)}
+    tires = Tires(*(n if n is not None else p for n, p in zip(
+        (new.tires.front_left, new.tires.front_right, new.tires.rear_left, new.tires.rear_right),
+        (previous.tires.front_left, previous.tires.front_right, previous.tires.rear_left, previous.tires.rear_right))))
+    return replace(new, **values, tires=tires, open_parts=new.open_parts or previous.open_parts,
+                   charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
+
+
+def pick_vehicle(vehicles: list[dict], wanted: str) -> dict | None:
+    """The car whose VIN or name is `wanted` (case-insensitive); the first one when nothing is wanted."""
+    wanted = wanted.strip().lower()
+    if not wanted:
+        return vehicles[0] if vehicles else None
+    for vehicle in vehicles:
+        if wanted in ((vehicle.get("vin") or "").lower(), (vehicle.get("display_name") or "").lower()):
+            return vehicle
+    return None
+
+
+def _date(text) -> date | None:
+    try:
+        return date.fromisoformat(str(text).strip())
+    except ValueError:
+        return None
+
+
+def _float(value) -> float | None:
+    try:
+        return float(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def page(text: str) -> HTMLResponse:
+    """The little page the login callback shows in the phone's browser: no scripts, no assets."""
+    body = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>Tesla</title><body style="font-family:sans-serif;max-width:30em;margin:3em auto;padding:0 1em">'
+            f'<h1>Tesla</h1><p>{html.escape(text)}</p></body>')
+    return HTMLResponse(body)
 
 
 class TeslaModule:
-    # ── Fetching in the dark ── True: fetch_json keeps calling while the screen is off (a data logger).
-    # False (the usual): a fetch waits until someone is in front of the mirror again.
-    keep_running = False
+    keep_running = False  # the card waits for someone in front of the mirror: no Fleet calls (and no cost) at night
 
-    def __init__(self, config):
-        # config: this module's settings from the admin page (config_schema.json), each at its default until the
-        # owner saves another, plus what the mirror adds.
-        # The mirror's helpers (self.render_template, self.translate, self.fetch_json, self.fetch, self.gpio, self.expose)
-        # are added after __init__: use them from run_loop.
+    def __init__(self, config, clock=now_utc):  # clock: a test passes its own
         self.config = config
         self.name = "mirrordash_tesla"
-        self.interval = config["interval"]
-        self.layout = config["layout"]  # ── Settings ── a dropdown: rows or a grid
+        self.interval = config.get("interval", 30)
         self.changed = asyncio.Event()  # set: render() again at once, not at the next interval
-
-        # ── Fetching data ──
-        self.api_key = config["api_key"]
-        self.location = config["location"]
-        self.update_now = False  # Home Assistant's Update now: the next fetch calls even if the answer is young
-
-        # ── Global settings ── the same for every module: language, time zone, units, location
-        self.time_format = config.get("globals", {}).get("time_format", "24h")
-
-        # ── A device at home ── the module reaches the home network only at "format": "lan-url" addresses
-        self.device_url = config["device_url"]
-
-        # ── Saving files ── data_dir is kept and backed up, cache_dir may be cleared; each copy has its own
-        self.state_file = os.path.join(config["data_dir"], "state.json") if config.get("data_dir") else None
-        self.state = self.load_state()
-
-        # ── Your own web address ── POST http://mirrordash.local<api_path>/value, with the Token setting
-        self.token = config["token"]
+        self.clock = clock
+        self.preview = config.get("preview", False)  # the admin page's preview: its sample answers, no login
         self.api_path = config.get("api_path", "")
-        self.router = APIRouter()
-        self.router.post("/value")(self.on_value)
 
-        # ── Messages ── from the mirror's hardware, and other modules' public ones
-        self.event_bus = config.get("event_bus")  # not there in a test
-        if self.event_bus:
-            self.event_bus.subscribe("hardware.button", self.on_button)
-            # Another module's public messages, the same way: self.event_bus.subscribe("mirrordash_x.y", ...)
-
-        # ── GPIO pins of your own ── a relay the mirror's button switches
-        self.relay_pin = config["relay_pin"]
-        self.relay = None
-        self.relay_on = False
-        self.gpio_error = None
-
-    async def render(self) -> str:
-        """The mirror shows what this returns, every interval and at once after self.changed.set(). No loop of
-        your own: write run_loop(self, broadcast_func) only for your own timing (a ticking clock, a stream)."""
-        if self.relay_pin and not self.relay and not self.gpio_error:  # ── GPIO pins of your own ── once
-            await self.take_relay()
-        data, message, icon, since = None, None, "cloud-off", None
-
-        # ── Fetching data ──
-        if not self.api_key:
-            data, icon = parse(EXAMPLE), "key-round"
-            message = self.translate("missing_key", "Example data. Add an API key in the module's settings.")
-        else:
-            # The key goes in a header, so it never ends up in a log or in a cached URL. On a failure, answer is
-            # the last good one (also after a restart) and error says what went wrong. An answer younger than
-            # the interval is reused, so saving a setting or a restart makes no call; max_age=0 always calls.
-            reply = await self.fetch_json(URL, headers={"Authorization": f"Bearer {self.api_key}"},
-                                          params={"q": self.location}, max_age=0 if self.update_now else None)
-            self.update_now = False
-            answer, error = reply
-            updated = reply.fetched_at  # when the data was downloaded, also for a saved answer; None without data
-            data = parse(answer) if answer is not None else None
-            if not error:
-                # ── Messages ── a public one: every module can subscribe to "mirrordash_tesla.value"
-                if self.event_bus:
-                    self.event_bus.publish(f"{self.name}.value", data["value"], public=True)
-                # ── Home Assistant (MQTT) ── the value as a sensor there
-                await self.share("value", data["value"])
-            else:
-                key, text = ERRORS.get(error, ("fetch_failed", "Couldn't update."))
-                message = self.translate(key, text)
-                icon = "key-round" if error == "rejected" else "cloud-off"
-                if data and updated:
-                    message += " " + self.translate("last_updated", "Last updated {time}.").format(
-                        time=self.clock(updated))
-            if data and updated:
-                since = int(updated.timestamp() * 1000)  # the data's time, for the card's script
-
-        rows = []
-        # ── Your own web address ── the last value sent to it, kept in data_dir
-        if "sent" in self.state:
-            rows.append((self.translate("sent", "Sent"), self.state["sent"]))
-        # ── A device at home ── self.fetch for an answer that isn't JSON: data is bytes
-        if self.device_url:
-            reply, _ = await self.fetch(self.device_url)
-            rows.append((self.translate("device", "At home"), reply.decode(errors="replace").strip()[:40] if reply else "–"))
-        # ── GPIO pins of your own ──
-        if self.relay:
-            rows.append((self.translate("relay", "Relay"),
-                         self.translate("on", "On") if self.relay_on else self.translate("off", "Off")))
-        if self.gpio_error and not message:
-            message, icon = self.gpio_error, "circuit-board"
-
-        if rows:
-            data = {"value": data["value"] if data else "–", "rows": [*(data["rows"] if data else []), *rows]}
-        return self.render_template("widget.html", data=data, layout=self.layout, message=message, icon=icon,
-                                    since=since)
-
-    def clock(self, moment: datetime) -> str:
-        """── Global settings ── a time as the mirror shows times."""
-        return moment.strftime("%I:%M %p" if self.time_format == "12h" else "%H:%M")
-
-    # ── Saving files ──
-    def load_state(self) -> dict:
-        if not self.state_file:
-            return {}
+        # ── Global settings ──
+        globals_ = config.get("globals", {})
+        self.language = globals_.get("language", "en")
+        self.time_format = globals_.get("time_format", "24h")
+        self.fahrenheit = globals_.get("temperature_unit") == "F"
         try:
-            with open(self.state_file, encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}  # not saved yet, or a broken file: start over
+            self.tz = ZoneInfo(globals_.get("timezone", "UTC"))
+        except Exception:  # unknown zone name
+            self.tz = ZoneInfo("UTC")
 
-    def save_state(self) -> None:
-        if self.state_file:
-            with open(self.state_file, "w", encoding="utf-8") as f:
-                json.dump(self.state, f)
+        # ── What to show ──
+        self.unit = resolve_unit(config.get("unit"), globals_)
+        self.fields = set(config.get("fields", DEFAULTS))
+        self.insurance_start = _date(config.get("insurance_start", ""))
+        odometer, allowed = _float(config.get("insurance_odometer")), _float(config.get("insurance_allowed"))
+        self.insurance_odometer = None if odometer is None else to_km(odometer, self.unit)
+        self.insurance_allowed = None if allowed is None else to_km(allowed, self.unit)
 
-    # ── Your own web address ──
-    async def on_value(self, body: dict, x_token: str = Header(default="")):
-        """POST <api_path>/value with {"value": 12} and the header X-Token: <the Token setting>. Anyone on the home
-        network can call it, so without the right token it does nothing (and with no token set, never)."""
-        if not self.token or not hmac.compare_digest(x_token.encode(), self.token.encode()):
-            raise HTTPException(status_code=403)
-        self.state["sent"] = str(body.get("value", ""))[:40]
-        self.save_state()
+        # ── Saved files ── data_dir is kept and backed up; without one (a test) a throwaway folder
+        data_dir = config.get("data_dir") or tempfile.mkdtemp(prefix="mirrordash_tesla_")
+        self.store = StateStore(data_dir)
+        self.insurance_store = InsuranceStore(data_dir)
+        self.state, self.next_poll_at = self.store.load()  # last known values survive a restart
+        self.problem: str | None = None  # of the last poll: a source.problem, "vehicle_missing" or "no_vehicle"
+        self.partner_problem: str | None = None
+        self.partner_retry_at: datetime | None = None
+
+        # ── Sources ── the mirror's fetch_json is added after __init__: every call goes through a lambda
+        self.source_kind = config.get("source", "fleet")
+        self.client_id = config.get("client_id", "").strip()
+        self.client_secret = config.get("client_secret", "").strip()
+        self.domain = config.get("domain", "").strip().removeprefix("https://").strip("/")
+        self.vehicle_wanted = config.get("vehicle", "")
+        self.pasted = config.get("auth_response", "").strip()
+        self.budget = Budget(data_dir, config.get("monthly_requests", 4500), lambda: self.clock(),
+                             globals_.get("timezone", "UTC"))
+        audience = AUDIENCE_NA if config.get("region", "eu") == "na" else AUDIENCE_EU
+        fetch = lambda *args, **kwargs: self.fetch_json(*args, **kwargs)  # noqa: E731
+        self.auth = TeslaAuth(data_dir, self.client_id, self.client_secret, f"https://{self.domain}/callback",
+                              fetch, audience, lambda: self.clock())
+        self.partner = PartnerRegistration(data_dir, self.auth, fetch, lambda: self.clock())
+        self.source = TeslaSource(fetch, self.auth.access_token, audience, on_request=self.budget.record,
+                                  on_unauthorized=self.auth.forget_access_token, clock=lambda: self.clock())
+        if self.preview:  # the sample answers stand in for a login
+            self.auth.state["refresh_token"] = "preview"
+        self.hass_url = config.get("url", "").strip()
+        self.hass_token = config.get("token", "").strip()
+        self.hass_prefix = config.get("prefix", "").strip()
+
+        # ── Your own web address ── the Tesla login
+        self.router = APIRouter()
+        self.router.get("/login")(self.login)
+        self.router.get("/callback")(self.callback)
+
+    # ── Text and formatting ──
+    def t(self, key: str, default: str, **values) -> str:
+        return self.translate(key, default).format(**values)
+
+    def clock_text(self, moment: datetime) -> str:
+        local = moment.astimezone(self.tz)
+        if self.time_format == "12h":
+            return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
+        return f"{local.hour:02d}:{local.minute:02d}"
+
+    def temperature(self, celsius: float) -> str:
+        value = celsius * 9 / 5 + 32 if self.fahrenheit else celsius
+        return f"{_number(value, 0, self.language)} °{'F' if self.fahrenheit else ''}"
+
+    def number(self, value: float, decimals: int = 0) -> str:
+        return _number(value, decimals, self.language)
+
+    # ── Logging in ──
+    def login_address(self) -> str:
+        return f"http://{mirror_address()}{self.api_path}/login"
+
+    async def login(self):
+        """GET <api_path>/login: on to Tesla's login page. Open to the home network, but it only redirects."""
+        if not (self.client_id and self.client_secret and self.domain):
+            return page("Set up the module first: enter the client ID, client secret and domain in its settings.")
+        callback = f"http://{mirror_address()}{self.api_path}/callback"
+        return RedirectResponse(self.auth.start_login(callback), status_code=302)
+
+    async def callback(self, code: str = "", state: str = "", error: str = ""):
+        """GET <api_path>/callback?code=…&state=…: Tesla's answer, passed on by the callback page on the domain."""
+        if error or not code:
+            return page("Tesla did not log you in. Go back and try again from the mirror's login address.")
+        problem = await self.auth.handle_callback(code, state or None)
+        if problem:
+            logger.warning("Tesla login failed: %s", problem)  # never the code or a token
+            return page("The login did not work (it may be old or already used). Open the login address on the "
+                        "mirror again.")
+        await self.ensure_partner(force=True)
+        self.next_poll_at = None
         self.changed.set()
-        return {"ok": True}
+        if self.partner_problem:
+            return page(f"Logged in to Tesla, but registering your app failed. {self.partner_problem}")
+        return page("Logged in to Tesla. You can close this page: the mirror shows your car now.")
 
-    # ── Messages ──
-    async def on_button(self, data: dict):
-        """A press on the mirror's button (what the owner set it to do has happened already): a double press
-        switches the relay."""
-        if self.relay and data.get("press") == "double":
-            await self.switch_relay(not self.relay_on)
+    async def ensure_partner(self, force: bool = False) -> bool:
+        """The app's one-time registration with Tesla. A failure is tried again every few minutes."""
+        now = self.clock()
+        if self.partner.registered(self.domain):
+            self.partner_problem = None
+            return True
+        if not force and self.partner_retry_at and now < self.partner_retry_at:
+            return False
+        self.partner_problem = await self.partner.ensure(self.domain)
+        self.partner_retry_at = now + timedelta(seconds=PARTNER_RETRY_SECONDS) if self.partner_problem else None
+        return self.partner_problem is None
 
-    # ── Home Assistant (MQTT) ── what config_schema.json's "exposes" declares, once the owner shares this module
-    # (Admin → Settings → MQTT): Home Assistant shows the value and the relay, and may switch it or ask for an update
-    async def share(self, name: str, value):
-        """A value of something "exposes" declares. A mirror before MirrorDash 0.10 has no self.expose: nothing then."""
-        if hasattr(self, "expose"):
-            await self.expose(name, value)
+    # ── What the card shows ──
+    async def render(self) -> str:
+        if self.source_kind == "hass":
+            return await self.render_hass()
+        return await self.render_fleet()
 
-    async def on_control(self, name: str, value):
-        """A command from Home Assistant, only for what "exposes" marks "control" and the owner allowed, its value
-        already checked against the declaration: True/False for the relay (a switch), None for a button."""
-        if name == "relay" and self.relay:  # with GPIO pins of your own
-            await self.switch_relay(value)
-        elif name == "update":
-            self.update_now = True
-            self.changed.set()
+    async def render_fleet(self) -> str:
+        if not self.preview and not (self.client_id and self.client_secret and self.domain):
+            return self.message(self.t("setup_fleet", "Set up Tesla in the module's settings: client ID, client "
+                                       "secret and domain."), "settings")
+        if self.pasted and not self.preview:
+            await self.auth.use_pasted(self.pasted)  # a code already used makes no call
+        if not self.auth.logged_in:
+            return self.login_card()
+        if not self.preview and not await self.ensure_partner():
+            return self.message(self.partner_problem or "", "triangle-alert")
+        if self.budget.exhausted:
+            note = self.t("budget_exhausted", "Monthly budget used up – showing the last known values")
+            return self.data_card(note) if self.state else self.message(note, "triangle-alert")
+        await self.poll_if_due()
+        if not self.auth.logged_in:  # Tesla refused the refresh token: a new login is the only way on
+            return self.login_card()
+        note = self.fleet_note()
+        if self.state is None:
+            return self.message(note or self.t("no_data", "Waiting for the car's data"), "cloud-off")
+        return self.data_card(note)
 
-    # ── GPIO pins of your own ──
-    async def take_relay(self):
-        """The relay's pin, if one is set. A pin the mirror uses, or a computer without GPIO, says why instead."""
-        if self.relay_pin:
-            try:
-                self.relay = await self.gpio([self.relay_pin], output=True)
-                await self.share("relay", self.relay_on)  # ── Home Assistant (MQTT) ──
-            except RuntimeError as e:
-                self.gpio_error = str(e)
+    def fleet_note(self) -> str | None:
+        """What went wrong at the last poll, as a line for the card."""
+        if self.problem == "vehicle_missing":
+            return self.t("vehicle_missing", "No car named or with VIN “{vehicle}” on this account.",
+                          vehicle=self.vehicle_wanted)
+        if self.problem == "no_vehicle":
+            return self.t("no_vehicle", "No car on this Tesla account.")
+        if self.problem:
+            return self.t("unreachable", "Can't reach Tesla – showing the last known values")
+        return None
 
-    async def switch_relay(self, on: bool):
-        """The relay on or off: from the mirror's button, or from Home Assistant."""
-        self.relay_on = on
-        self.relay.set(self.relay_pin, int(on))
-        await self.share("relay", on)  # ── Home Assistant (MQTT) ──
-        self.changed.set()
+    async def poll_if_due(self) -> None:
+        """Asks Tesla only when the budget's pace says so; between polls the card is redrawn from the last state."""
+        now = self.clock()
+        if self.next_poll_at and now < self.next_poll_at:
+            return
+        vehicles = await self.source.list_vehicles()
+        vehicle = pick_vehicle(vehicles, self.vehicle_wanted) if vehicles is not None else None
+        if vehicles is None:
+            self.problem = self.source.problem or "unavailable"
+        elif vehicle is None:
+            self.problem = "vehicle_missing" if self.vehicle_wanted.strip() else "no_vehicle"
+        else:
+            new = await self.source.read(vehicle, self.state)
+            self.problem = self.source.problem
+            self.state = merge_asleep(new, self.state)
+        activity = self.state.activity if self.state and not self.problem else PROBLEM_RETRY
+        wait = self.budget.next_interval(activity)
+        self.next_poll_at = now + timedelta(seconds=wait)
+        if self.source.busy_until and self.source.busy_until > self.next_poll_at:
+            self.next_poll_at = self.source.busy_until
+        self.store.save(self.state, self.next_poll_at)
+
+    async def render_hass(self) -> str:
+        url, token, prefix = ((self.hass_url or "http://homeassistant.local:8123", "preview", PREVIEW_PREFIX)
+                              if self.preview else (self.hass_url, self.hass_token, self.hass_prefix))
+        if not (url and token and prefix):
+            return self.message(self.t("setup_hass", "Set up Tesla in the module's settings: Home Assistant "
+                                       "address, token and entity prefix."), "settings")
+        state, problem = await fetch_state(self.fetch_json, url, token, prefix, self.state, self.clock())
+        note = None
+        if problem:
+            note = self.hass_note(problem, prefix)
+        else:
+            self.state = merge_asleep(state, self.state)
+            self.store.save(self.state, None)
+        if self.state is None:
+            return self.message(note, "cloud-off")
+        return self.data_card(note)
+
+    def hass_note(self, problem, prefix: str) -> str:
+        if problem.key == "rejected":
+            return self.t("hass_rejected", "Home Assistant rejected the token. Check it in the module's settings.")
+        if problem.key == "offline":
+            return self.t("hass_offline", "Can't reach Home Assistant.")
+        if problem.key == "no_entities":
+            text = self.t("hass_no_entities", "No Tesla found with the prefix “{prefix}”.", prefix=prefix)
+            if problem.candidates:
+                text += " " + self.t("hass_candidates", "Did you mean: {list}?", list=", ".join(problem.candidates[:5]))
+            return text
+        return self.t("hass_error", "Couldn't read Home Assistant.")
+
+    # ── Cards ──
+    def message(self, text: str, icon: str) -> str:
+        return self.render_template("widget.html", kind="message", message={"text": text, "icon": icon})
+
+    def login_card(self) -> str:
+        url = self.login_address()
+        login = {
+            "status": self.t("login_status", "Not connected"), "heading": self.t("login_heading", "Log in"),
+            "text": self.t("login_text", "Connect the car to see charging and range here."),
+            "open": self.t("login_open", "Or open"), "url": url, "qr": qr_svg(url),
+            "hint": self.t("login_hint", "Scan the QR code with your phone. You only do this once."),
+        }
+        return self.render_template("widget.html", kind="login", login=login)
+
+    def status_line(self, state: VehicleState) -> dict:
+        t, show = self.t, self.fields
+        lock = None
+        if "locked" in show and state.locked is not None:
+            lock = t("locked", "Locked") if state.locked else t("unlocked", "Unlocked")
+        if state.activity == Activity.CHARGING:
+            parts = [t("charging", "Charging")]
+            if state.charging_power_kw is not None:
+                parts.append(f"{self.number(state.charging_power_kw, 1)} kW")
+            if state.minutes_to_full is not None:
+                parts.append(t("full_at", "full {time}", time=self.clock_text(
+                    self.clock() + timedelta(minutes=state.minutes_to_full))))
+            return {"text": " · ".join(parts), "icon": "zap", "cls": "is-charging"}
+        if state.activity == Activity.DRIVING:
+            return {"text": t("driving", "Driving"), "icon": None, "cls": "driving"}
+        if state.activity == Activity.ASLEEP:
+            text = (t("asleep_since", "Asleep since {time}", time=self.clock_text(state.asleep_since))
+                    if state.asleep_since else t("asleep", "Asleep"))
+            return {"text": text, "icon": "moon", "cls": "asleep"}
+        if state.activity == Activity.PARKED:
+            return {"text": " · ".join([t("parked", "Parked"), *([lock] if lock else [])]), "icon": None, "cls": ""}
+        return {"text": t("no_data", "Waiting for the car's data"), "icon": None, "cls": "asleep"}
+
+    def chips(self, state: VehicleState) -> list[dict]:
+        t, show = self.t, self.fields
+        chips = []
+        if "locked" in show and state.locked is not None:
+            chips.append({"icon": "lock" if state.locked else "lock-open",
+                          "text": t("locked", "Locked") if state.locked else t("unlocked", "Unlocked"), "cls": ""})
+        if "sentry" in show and state.sentry_on is not None:
+            chips.append({"icon": "eye", "text": t("sentry_on", "Sentry on") if state.sentry_on
+                          else t("sentry_off", "Sentry off"), "cls": "" if state.sentry_on else "off"})
+        if "climate" in show and state.climate_on is not None:
+            chips.append({"icon": "fan", "text": t("climate_on", "Climate on") if state.climate_on
+                          else t("climate_off", "Climate off"), "cls": "" if state.climate_on else "off"})
+        if "open_parts" in show and state.open_parts:
+            parts = ", ".join(t(f"part_{p}", p) for p in state.open_parts if p in OPEN_PARTS)
+            chips.append({"icon": "triangle-alert", "text": t("open_parts", "Open: {parts}", parts=parts),
+                          "cls": "warn"})
+        return chips
+
+    def stats(self, state: VehicleState) -> list[dict]:
+        t, show = self.t, self.fields
+        stats = []
+        if "power" in show and state.charging_power_kw is not None:
+            stats.append((t("label_power", "Power"), f"{self.number(state.charging_power_kw, 1)} kW"))
+        if "time_to_full" in show and state.minutes_to_full is not None:
+            stats.append((t("label_full", "Full"), self.clock_text(
+                self.clock() + timedelta(minutes=state.minutes_to_full))))
+        if "inside_temp" in show and state.inside_temp_c is not None:
+            stats.append((t("label_inside", "Inside"), self.temperature(state.inside_temp_c)))
+        if "outside_temp" in show and state.outside_temp_c is not None:
+            stats.append((t("label_outside", "Outside"), self.temperature(state.outside_temp_c)))
+        return [{"label": label, "value": value} for label, value in stats]
+
+    def side_stats(self, state: VehicleState) -> list[dict]:
+        t, show = self.t, self.fields
+        stats = []
+        if "odometer" in show and state.odometer_km is not None:
+            stats.append((t("label_odometer", "Odometer"), format_distance(state.odometer_km, self.unit, self.language)))
+        if "software" in show and state.software_version:
+            stats.append((t("label_software", "Software"), state.software_version))
+        return [{"label": label, "value": value} for label, value in stats]
+
+    def insurance(self, state: VehicleState, dim: bool) -> dict | None:
+        if "insurance" not in self.fields:
+            return None
+        today = self.clock().astimezone(self.tz).date()
+        status = insurance_status(self.insurance_start, self.insurance_odometer, self.insurance_allowed,
+                                  state.odometer_km, today, self.insurance_store)
+        if status is None:
+            return None
+        left = format_distance(abs(status.remaining_km), self.unit, self.language)
+        return {
+            "label": self.t("label_insurance", "Insurance"),
+            "value": self.t("insurance_left", "{value} left", value=left) if status.remaining_km >= 0
+            else self.t("insurance_over", "{value} over", value=left),
+            "of": self.t("insurance_of", "of {total}", total=self.number(convert_km(status.allowed_km, self.unit))),
+            "fill": round(min(status.used_share, 1) * 100, 1), "marker": round(status.expected_share * 100, 1),
+            "ahead": status.ahead, "cls": "is-warnline" if status.ahead else "is-dim" if dim else "is-ins",
+        }
+
+    def tires(self, state: VehicleState) -> dict | None:
+        values = [state.tires.front_left, state.tires.front_right, state.tires.rear_left, state.tires.rear_right]
+        if "tires" not in self.fields or all(v is None for v in values):
+            return None
+        return {"label": self.t("label_tires", "Tyre pressure (bar)"),
+                "pressures": [self.number(v, 1) if v is not None else "–" for v in values],
+                "low": [v is not None and v < LOW_PRESSURE_BAR for v in values]}
+
+    def data_card(self, note: str | None = None) -> str:
+        """The card for self.state; `note` (a problem) replaces the status line and dims the values."""
+        state, t = self.state, self.t
+        if note:  # what is old is not "charging at 7 kW, full at 14:40" any more
+            state = replace(state, charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
+        charging = state.activity == Activity.CHARGING
+        low = state.battery_level is not None and state.battery_level < LOW_BATTERY and not charging
+        dim = state.activity == Activity.ASLEEP or bool(note)
+        level = state.battery_level
+        limit = state.charge_limit if "charge_limit" in self.fields else None
+        hero_cls = "is-dim" if dim else "is-charging" if charging else "is-low" if low else ""
+        rate = (format_rate(state.charge_rate_km_per_h, self.unit, self.language)
+                if "rate" in self.fields and charging and state.charge_rate_km_per_h is not None else None)
+        status = ({"text": note, "icon": "triangle-alert", "cls": "err"} if note
+                  else self.status_line(state) if "status_line" in self.fields else None)
+        used, api_limit = self.budget.used, self.budget.monthly_limit
+        card = {
+            "status": status, "dim": dim, "cls": hero_cls,
+            "hero": {"pct": str(level) if level is not None else "–",
+                     "range": self.number(convert_km(state.range_km, self.unit)) if state.range_km is not None else None,
+                     "unit": unit_label(self.unit), "rate": rate},
+            "led": {"fill": level or 0, "limit": limit,
+                    "label": t("limit", "Limit {n} %", n=limit) if limit else None},
+            "low_message": t("low_battery", "Low battery") if low else None,
+            "chips": self.chips(state), "stats": self.stats(state), "insurance": self.insurance(state, dim),
+            "side_stats": self.side_stats(state), "tires": self.tires(state),
+            "footer": {"updated": t("updated", "Last updated {time}", time=self.clock_text(state.updated_at))
+                       if state.updated_at else None,
+                       "api": t("api_used", "API {used}/{limit}", used=self.number(used), limit=self.number(api_limit))
+                       if self.source_kind == "fleet" else None,
+                       "api_error": self.source_kind == "fleet" and self.budget.exhausted},
+        }
+        return self.render_template("widget.html", kind="data", card=card)

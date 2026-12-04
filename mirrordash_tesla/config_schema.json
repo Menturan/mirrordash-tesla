@@ -3,60 +3,267 @@
   "title": "Tesla",
   "description": "Your Tesla's battery, charging and status, from Tesla's Fleet API or Home Assistant",
   "requires_mirrordash": "0.21",
+  "preferred_width": "28rem",
   "type": "object",
   "properties": {
-    "api_key": {
+    "source": {
       "type": "string",
+      "default": "fleet",
+      "enum": [
+        "fleet",
+        "hass"
+      ],
+      "enum_titles": [
+        "Tesla Fleet API",
+        "Home Assistant"
+      ],
+      "title": "Data from",
+      "description": "Where the car's values come from."
+    },
+    "client_id": {
+      "type": "string",
+      "default": "",
+      "title": "Client ID",
+      "description": "Your Tesla app's client ID from developer.tesla.com.",
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      },
+      "group": "Tesla Fleet API"
+    },
+    "client_secret": {
+      "type": "string",
+      "default": "",
+      "title": "Client secret",
+      "description": "Your Tesla app's client secret.",
       "format": "password",
-      "default": "",
-      "title": "API key",
-      "description": "Your key from the service's website. The module's README says where to get one."
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      },
+      "group": "Tesla Fleet API"
     },
-    "location": {
+    "domain": {
       "type": "string",
-      "default": "Stockholm",
-      "title": "Location",
-      "description": "What to look up."
+      "default": "",
+      "title": "Domain",
+      "description": "Where your public key is hosted, e.g. yourname.github.io (GitHub Pages is free).",
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      },
+      "help": "Tesla only accepts apps whose public key is served from a domain you control. docs/SETUP.md in the module's repository walks through GitHub Pages step by step.",
+      "group": "Tesla Fleet API"
     },
-    "interval": {
+    "region": {
+      "type": "string",
+      "default": "eu",
+      "enum": [
+        "eu",
+        "na"
+      ],
+      "enum_titles": [
+        "Europe, Middle East and Africa",
+        "North America and Asia-Pacific"
+      ],
+      "title": "Region",
+      "description": "Tesla's Fleet API region for your account.",
+      "group": "Tesla Fleet API",
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      }
+    },
+    "vehicle": {
+      "type": "string",
+      "default": "",
+      "title": "Car",
+      "description": "Optional: the car's VIN or name. Blank: the first car on the account.",
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      },
+      "group": "Tesla Fleet API"
+    },
+    "auth_response": {
+      "type": "string",
+      "default": "",
+      "title": "Login address or code",
+      "description": "Fallback: if the login does not reach the mirror, paste the address or code the callback page shows.",
+      "format": "password",
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      },
+      "group": "Tesla Fleet API"
+    },
+    "monthly_requests": {
       "type": "integer",
-      "default": 600,
-      "title": "Update interval",
-      "unit": "s",
-      "description": "Time between updates. Stay within the service's request limits."
+      "default": 4500,
+      "minimum": 1,
+      "title": "Requests per month",
+      "description": "Every Fleet API call is billed. The module paces itself to last the month.",
+      "help": "Tesla's monthly $10 discount covers roughly this many requests. Driving and charging are polled more often than a parked or sleeping car, and the card shows the last known values once the budget is used up.",
+      "group": "Tesla Fleet API",
+      "show_if": {
+        "source": [
+          "fleet"
+        ]
+      }
     },
-    "layout": {
+    "url": {
       "type": "string",
-      "default": "list",
-      "enum": ["list", "grid"],
-      "enum_titles": ["Rows", "Side by side"],
-      "title": "Look",
-      "description": "How the values are shown."
-    },
-    "device_url": {
-      "type": "string",
-      "format": "lan-url",
       "default": "",
-      "title": "Device at Home",
-      "description": "Optional: the address of a device on your home network whose answer is shown, e.g. http://192.168.1.20/status."
+      "title": "Home Assistant address",
+      "description": "The address of your Home Assistant, e.g. http://homeassistant.local:8123.",
+      "format": "lan-url",
+      "shared": true,
+      "show_if": {
+        "source": [
+          "hass"
+        ]
+      },
+      "group": "Home Assistant"
     },
     "token": {
       "type": "string",
-      "format": "password",
       "default": "",
       "title": "Access token",
-      "description": "Optional: lets a phone shortcut or Home Assistant send a value to the module (see its README). Empty: nobody can."
+      "description": "A long-lived access token from your Home Assistant profile.",
+      "format": "password",
+      "shared": true,
+      "show_if": {
+        "source": [
+          "hass"
+        ]
+      },
+      "group": "Home Assistant"
     },
-    "relay_pin": {
-      "type": "integer",
+    "prefix": {
+      "type": "string",
+      "default": "",
+      "title": "Entity prefix",
+      "description": "The car's entity name prefix, e.g. my_tesla (from sensor.my_tesla_battery_level).",
+      "show_if": {
+        "source": [
+          "hass"
+        ]
+      },
+      "group": "Home Assistant"
+    },
+    "fields": {
+      "type": "array",
+      "title": "Show",
+      "description": "What the card shows besides the battery and range.",
+      "default": [
+        "status_line",
+        "charge_limit",
+        "rate",
+        "power",
+        "time_to_full",
+        "locked",
+        "sentry",
+        "climate",
+        "inside_temp",
+        "outside_temp",
+        "insurance",
+        "tires",
+        "odometer"
+      ],
+      "items": {
+        "type": "string",
+        "enum": [
+          "status_line",
+          "charge_limit",
+          "rate",
+          "power",
+          "time_to_full",
+          "locked",
+          "sentry",
+          "climate",
+          "inside_temp",
+          "outside_temp",
+          "insurance",
+          "tires",
+          "odometer",
+          "software",
+          "open_parts"
+        ],
+        "enum_titles": [
+          "Status line",
+          "Charge limit",
+          "Charging speed (km/h added)",
+          "Charging power",
+          "Time when fully charged",
+          "Locked / unlocked",
+          "Sentry mode",
+          "Climate on / off",
+          "Temperature inside",
+          "Temperature outside",
+          "Insurance mileage",
+          "Tyre pressure",
+          "Odometer",
+          "Software version",
+          "Open doors and windows"
+        ]
+      }
+    },
+    "unit": {
+      "type": "string",
+      "default": "mirror",
+      "enum": [
+        "mirror",
+        "km",
+        "miles",
+        "mil"
+      ],
+      "enum_titles": [
+        "Same as the mirror",
+        "Kilometres",
+        "Miles",
+        "Mil (10 km)"
+      ],
+      "title": "Distance unit",
+      "description": "How distances are shown."
+    },
+    "insurance_start": {
+      "type": "string",
+      "default": "",
+      "title": "Start date",
+      "description": "Start of the insurance year, as YYYY-MM-DD. Blank: no mileage line.",
+      "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
+      "pattern_message": "Write the date as YYYY-MM-DD.",
+      "group": "Insurance mileage"
+    },
+    "insurance_odometer": {
+      "type": "number",
       "default": 0,
-      "title": "Relay GPIO Pin",
-      "description": "Optional: the GPIO (BCM) number of a relay that a double press on the mirror's button switches. 0: none."
+      "minimum": 0,
+      "title": "Odometer at start",
+      "description": "The odometer on the start date, in the unit above.",
+      "group": "Insurance mileage"
+    },
+    "insurance_allowed": {
+      "type": "number",
+      "default": 0,
+      "minimum": 0,
+      "title": "Allowed distance per year",
+      "description": "What your insurance allows per year, in the unit above. 0: no mileage line.",
+      "group": "Insurance mileage"
+    },
+    "interval": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 5,
+      "title": "Update interval",
+      "unit": "s",
+      "description": "How often the card is redrawn. Tesla is asked only as often as the request budget allows."
     }
-  },
-  "exposes": {
-    "value": {"type": "sensor", "title": "Value"},
-    "relay": {"type": "switch", "title": "Relay", "control": true},
-    "update": {"type": "button", "title": "Update now", "control": true}
   }
 }

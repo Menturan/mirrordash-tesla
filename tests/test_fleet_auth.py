@@ -131,3 +131,15 @@ async def test_partner_token_request(tmp_path):
     assert await a.partner_token() == ("partner", None)
     assert f.call_args.kwargs["data"] == {"grant_type": "client_credentials", "client_id": "cid",
                                           "client_secret": "sec", "scope": A.SCOPE, "audience": A.AUDIENCE_NA}
+
+
+@pytest.mark.asyncio
+async def test_a_pasted_code_is_tried_again_when_tesla_was_unreachable(tmp_path):
+    from mirrordash_tesla.fleet.auth import TeslaAuth, UNAVAILABLE
+    from unittest.mock import AsyncMock
+    from tests.fleet_helpers import Answer, Clock
+    fetch = AsyncMock(side_effect=[Answer(None, "offline"),
+                                   Answer({"access_token": "a", "refresh_token": "r", "expires_in": 3600})])
+    auth = TeslaAuth(str(tmp_path), "id", "secret", "https://example.github.io/callback", fetch, clock=Clock())
+    assert await auth.use_pasted("code123") == UNAVAILABLE
+    assert await auth.use_pasted("code123") is None and auth.logged_in

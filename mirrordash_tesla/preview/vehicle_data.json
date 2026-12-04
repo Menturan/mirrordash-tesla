@@ -1,0 +1,32 @@
+{
+  "response": {
+    "display_name": "Min bil",
+    "charge_state": {
+      "battery_level": 68,
+      "battery_range": 193.9,
+      "charge_limit_soc": 90,
+      "charging_state": "Charging",
+      "charger_power": 7,
+      "charge_rate": 23.6,
+      "minutes_to_full_charge": 130
+    },
+    "climate_state": {
+      "inside_temp": 21.0,
+      "outside_temp": 4.0,
+      "is_climate_on": false
+    },
+    "vehicle_state": {
+      "locked": true,
+      "sentry_mode": true,
+      "odometer": 11445.7,
+      "car_version": "2025.20.7 abc123",
+      "tpms_pressure_fl": 2.9,
+      "tpms_pressure_fr": 2.9,
+      "tpms_pressure_rl": 2.4,
+      "tpms_pressure_rr": 2.9
+    },
+    "drive_state": {
+      "shift_state": null
+    }
+  }
+}

@@ -127,7 +127,11 @@ class TeslaAuth:
         answer, error = await self.fetch_json(TOKEN_URL, method="POST", max_age=0, data={
             "grant_type": "authorization_code", "client_id": self.client_id, "client_secret": self.client_secret,
             "code": code, "audience": self.audience, "redirect_uri": self.redirect_uri})
-        return self._take(answer, error)
+        problem = self._take(answer, error)
+        if problem == UNAVAILABLE:  # Tesla never saw the code: a pasted one may be tried again
+            self.state.pop("last_code", None)
+            self._save()
+        return problem
 
     # ── tokens ──
     def _take(self, answer, error) -> str | None:
