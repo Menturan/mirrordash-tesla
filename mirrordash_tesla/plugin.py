@@ -37,6 +37,7 @@ logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
 DEFAULT_MONTHLY_REQUESTS = 4500
+CALLBACK_WAIT = 20  # seconds the callback page waits for the login: the SDK wants an answer within 30
 PREVIEW_FULL_IN = timedelta(hours=2, minutes=10)  # the preview's charging car is always this far from full
 # What a partner problem says, English here and translated on the card by "partner_<key>"
 PARTNER_TEXTS = {
@@ -105,6 +106,8 @@ class TeslaModule:
         self.schedule = self.store.load_schedule()  # next read, last attempt, was asleep, failures: kept too
         self.problem: str | None = None  # of the last poll: a source.problem, "vehicle_missing" or "no_vehicle"
         self.partner_problem = None  # a PartnerProblem while registering the app fails
+        self.login_task: asyncio.Task | None = None  # the latest callback's login, maybe still running
+        self.login_tasks: set[asyncio.Task] = set()  # every login still running: a task nobody holds can be collected
 
         # ── Sources ── the mirror's fetch_json is added after __init__: every call goes through a lambda
         self.source_kind = config.get("source", "fleet")
@@ -167,21 +170,39 @@ class TeslaModule:
         return RedirectResponse(self.auth.start_login(callback), status_code=302)
 
     async def callback(self, code: str = "", state: str = "", error: str = ""):
-        """GET <api_path>/callback?code=…&state=…: Tesla's answer, passed on by the callback page on the domain."""
+        """GET <api_path>/callback?code=…&state=…: Tesla's answer, passed on by the callback page on the domain.
+        The mirror's fetch_json waits while its screen is off, but the route must answer within the SDK's 30 s:
+        the login runs as a task that goes on after a "finishes when the screen is on" answer."""
         if error or not code:
             return page("Tesla did not log you in. Go back and try again from the mirror's login address.")
-        problem = await self.auth.handle_callback(code, state or None)
-        if problem:
-            logger.warning("Tesla login failed: %s", problem)  # never the code or a token
-            return page("The login did not work (it may be old or already used). Open the login address on the "
+        task = asyncio.ensure_future(self.finish_login(code, state or None))
+        self.login_task = task
+        self.login_tasks.add(task)
+        task.add_done_callback(self.login_tasks.discard)
+        try:
+            return page(await asyncio.wait_for(asyncio.shield(task), CALLBACK_WAIT))
+        except TimeoutError:
+            return page("Tesla said yes. The mirror finishes logging in as soon as its screen is on – you can "
+                        "close this page.")
+
+    async def finish_login(self, code: str, state: str | None) -> str:
+        """The token exchange and the app's registration; the words for the callback page. Never raises."""
+        try:
+            problem = await self.auth.handle_callback(code, state)
+            if problem:
+                logger.warning("Tesla login failed: %s", problem)  # never the code or a token
+                return ("The login did not work (it may be old or already used). Open the login address on the "
                         "mirror again.")
-        await self.ensure_partner(force=True)
-        self.next_poll_at = None
-        self.changed.set()
-        if self.partner_problem:
-            return page("Logged in to Tesla, but registering your app failed. "
+            await self.ensure_partner(force=True)
+            self.next_poll_at = None
+            self.changed.set()
+            if self.partner_problem:
+                return ("Logged in to Tesla, but registering your app failed. "
                         + self.partner_text(self.partner_problem, translated=False))
-        return page("Logged in to Tesla. You can close this page: the mirror shows your car now.")
+            return "Logged in to Tesla. You can close this page: the mirror shows your car now."
+        except Exception:  # a task's error would be seen by nobody
+            logger.exception("Tesla login failed unexpectedly")
+            return "The login did not work. Open the login address on the mirror again."
 
     async def ensure_partner(self, force: bool = False) -> bool:
         """The app's one-time registration with Tesla. A failure waits (10 minutes, doubling to 24 hours, kept
@@ -311,7 +332,12 @@ class TeslaModule:
             self.problem = self.source.problem or "unavailable"
             return None
         vehicle = pick_vehicle(vehicles, self.vehicle_wanted)
-        self.problem = None if vehicle else ("vehicle_missing" if self.vehicle_wanted.strip() else "no_vehicle")
+        if vehicle is None:
+            self.problem = "vehicle_missing" if self.vehicle_wanted.strip() else "no_vehicle"
+        elif self.schedule.failures > 0:  # the free list works, the reads still fail: the note stays
+            self.problem = self.problem if self.problem not in (None, "vehicle_missing", "no_vehicle") else "unavailable"
+        else:
+            self.problem = None
         return vehicle
 
     async def read_vehicle(self, vehicle: dict) -> Plan:

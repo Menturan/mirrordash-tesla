@@ -1,6 +1,7 @@
 """The module end to end: settings in, what the template gets out. The clock is fake (2026-06-10 10:30 UTC,
 12:30 in Stockholm: mid-month, mid-day); nothing here depends on the real time."""
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -1185,3 +1186,46 @@ async def test_the_full_time_names_the_day_when_it_is_not_today(tmp_path):
     card = (await module.render())["card"]
     assert "full Jun 11 02:30" in card["status"]["text"]
     assert ("Full", "Jun 11 02:30") in [(s["label"], s["value"]) for s in card["stats"]]
+
+
+@pytest.mark.asyncio
+async def test_the_error_note_stays_while_the_read_backs_off_and_goes_when_a_read_succeeds(tmp_path):
+    module = make_module(tmp_path)
+    assert (await module.render())["card"]["status"]["icon"] == "zap"
+    module.tesla.errors["/vehicle_data"] = "http 500"
+    for _ in range(15):  # 150 minutes: the free list works, the reads are backed off up to 2 hours
+        module.the_clock.advance(600)
+        status = (await module.render())["card"]["status"]
+        assert status["cls"] == "err" and status["text"].startswith("Can't reach Tesla")
+    assert module.schedule.failures > 0
+    del module.tesla.errors["/vehicle_data"]
+    for _ in range(13):  # the next read is due at most 2 hours after the last failure
+        module.the_clock.advance(600)
+        shown = await module.render()
+        if module.schedule.failures == 0:
+            break
+    assert module.schedule.failures == 0
+    assert shown["card"]["status"]["icon"] == "zap"
+
+
+# ── The callback answers within the SDK's time even while the mirror's screen is off ──
+@pytest.mark.asyncio
+async def test_a_callback_that_waits_for_the_screen_answers_in_time_and_finishes_later(tmp_path, monkeypatch):
+    monkeypatch.setattr(plugin, "CALLBACK_WAIT", 0.05)
+    screen_on = asyncio.Event()
+    tesla = FakeTesla()
+
+    async def fetch_when_screen_is_on(url, **kwargs):
+        await screen_on.wait()
+        return await tesla(url, **kwargs)
+
+    module = make_module(tmp_path, tesla, logged_in=False, registered=False)
+    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
+    module.fetch_json = fetch_when_screen_is_on
+    response = await module.callback(code="the-code", state=state)
+    assert "finishes logging in as soon as its screen is on" in response.body.decode()
+    assert not module.auth.logged_in
+    screen_on.set()
+    await asyncio.wait_for(module.login_task, 2)
+    assert module.auth.logged_in and module.partner.registered(DOMAIN)
+    assert module.changed.is_set() and module.next_poll_at is None
