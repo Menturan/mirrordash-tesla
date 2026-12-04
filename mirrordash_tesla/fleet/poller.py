@@ -51,7 +51,8 @@ def failure_wait(failures: int) -> float:
 def read_due_at(now: datetime, schedule: Schedule, spacing: Spacing) -> datetime:
     """When an online car may be read: now or earlier when due. A car that just woke (or nothing planned) is
     due at once, a read otherwise when planned; never before the spacing after the last attempt."""
-    planned = None if schedule.was_asleep else schedule.next_read_at
+    # a wake skips the parked suspension, not a failure's back-off (failures > 0 means next_read_at is one)
+    planned = None if schedule.was_asleep and not schedule.failures else schedule.next_read_at
     gate = _in(schedule.last_attempt, spacing(DRIVING_READ)) if schedule.last_attempt else None
     return max((t for t in (planned, gate) if t), default=now)
 
@@ -90,7 +91,9 @@ def after_read(now: datetime, schedule: Schedule, *, listed_asleep: bool, attemp
                problem: str | None, activity: Activity, spacing: Spacing,
                busy_until: datetime | None) -> tuple[Schedule, Plan]:
     """The schedule and plan after the source's read. Only the list saying asleep marks a wake (a 408 does not)."""
-    schedule = Schedule(schedule.next_read_at, now if attempted else schedule.last_attempt, listed_asleep,
+    # an online car that was not even asked (no token, rate limited) is still as woken as it was
+    was_asleep = listed_asleep or (schedule.was_asleep and not attempted)
+    schedule = Schedule(schedule.next_read_at, now if attempted else schedule.last_attempt, was_asleep,
                         schedule.failures)
     if failed:
         failures = schedule.failures + 1

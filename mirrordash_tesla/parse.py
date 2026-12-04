@@ -19,6 +19,18 @@ def parse_float(value) -> float | None:
         return None
 
 
+def parse_positive_int(value, default: int) -> int:
+    """A whole number above zero (also "900" or 900.0); anything else (None, "", "abc", 4500.5, inf, True) is
+    `default`."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+        return int(number) if number > 0 and number == int(number) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def to_km(value: float, unit: str) -> float:
     """The inverse of units.convert_km: what the owner typed in the card's unit, as kilometres."""
     return value * {"miles": KM_PER_MILE, "mil": KM_PER_MIL}.get(unit, 1.0)

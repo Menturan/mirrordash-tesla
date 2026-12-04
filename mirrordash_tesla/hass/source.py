@@ -12,7 +12,7 @@ unit_of_measurement to metric.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import ceil
 
 from ..vehicle import Activity, Tires, VehicleState
@@ -193,14 +193,17 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
         asleep_since = previous.asleep_since if previous and previous.asleep_since else now
 
     charge_limit = _number(get("number", "charge_limit"))
+    charging = activity is Activity.CHARGING  # HA reports 0 (or an old time) for these otherwise
+    minutes = _minutes_until(get("sensor", "time_to_full_charge"), now) if charging else None
     state = VehicleState(
         activity=activity,
         battery_level=None if battery is None else round(battery),
         range_km=_km(get("sensor", "battery_range")),
         charge_limit=None if charge_limit is None else round(charge_limit),
-        charging_power_kw=_kw(get("sensor", "charger_power")),
-        charge_rate_km_per_h=_km_per_h(get("sensor", "charge_rate")),
-        minutes_to_full=_minutes_until(get("sensor", "time_to_full_charge"), now),
+        charging_power_kw=_kw(get("sensor", "charger_power")) if charging else None,
+        charge_rate_km_per_h=_km_per_h(get("sensor", "charge_rate")) if charging else None,
+        minutes_to_full=minutes,
+        full_at=None if minutes is None else now + timedelta(minutes=minutes),
         locked=None if lock is None else not lock,  # _is_on reads "unlocked" as on
         open_parts=_open_parts(get),
         inside_temp_c=_celsius(get("sensor", "inside_temperature")),

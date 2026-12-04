@@ -7,6 +7,7 @@ only by its status: "rejected" is 401/403, "http 400" is Tesla's 400, "offline" 
 All clocks are callables returning an aware UTC datetime, so tests can fake time.
 """
 
+import asyncio
 import base64
 import hmac
 import json
@@ -29,6 +30,8 @@ SCOPE = "openid offline_access vehicle_device_data"
 
 LOGIN_NEEDED = "login_needed"  # the owner has to log in to Tesla again
 UNAVAILABLE = "unavailable"  # Tesla can't be reached or had a hiccup: keep the login, try again later
+NONCE_LIFETIME = timedelta(minutes=15)  # a login started longer ago than this is not accepted any more
+NONCE_MAX = 5  # logins in progress at once
 PASTED_RETRY_SECONDS = 600  # a pasted code that Tesla never saw is sent again this often, not at every render
 
 
@@ -75,7 +78,9 @@ class TeslaAuth:
         self.state_file = os.path.join(data_dir, "token.json")
         self.client_id, self.client_secret, self.redirect_uri = client_id, client_secret, redirect_uri
         self.audience, self.fetch_json, self.clock = audience, fetch_json, clock
-        self.state = self._load()  # refresh_token, nonce (of the login in progress), pasted_code, pasted_retry_at
+        # refresh_token, audience (of the login), nonces (logins in progress: n, at), pasted_code, pasted_retry_at
+        self.state = self._load()
+        self._lock = asyncio.Lock()  # one code exchange or refresh at a time: refresh tokens are single-use
         self._access: tuple[str, datetime] | None = None  # kept in memory only: it's cheap to get a new one
 
     # ── persistence ── data_dir is kept and backed up
@@ -90,27 +95,57 @@ class TeslaAuth:
 
     @property
     def logged_in(self) -> bool:
-        return bool(self.state.get("refresh_token"))
+        return bool(self.state.get("refresh_token")) and self._audience_matches()
+
+    def _audience_matches(self) -> bool:
+        """A login made for the other region is no use here; a file without audience (old) counts as matching."""
+        stored = self.state.get("audience")
+        return stored is None or stored == self.audience
 
     # ── logging in ──
     def start_login(self, callback_url: str) -> str:
-        """The Tesla login address. The nonce is saved first: a restart between login and callback is fine."""
+        """The Tesla login address. The nonce is saved first: a restart between login and callback is fine.
+        Several logins may be under way (two phones); each nonce works once, for 15 minutes."""
         state = make_state(callback_url)
-        self.state["nonce"] = parse_state(state)[1]
+        nonces = self._live_nonces() + [{"n": parse_state(state)[1], "at": self.clock().isoformat()}]
+        self.state["nonces"] = nonces[-NONCE_MAX:]
         self._save()
         return login_url(self.client_id, self.redirect_uri, state)
 
-    def check_state(self, state: str | None) -> bool:
-        """Does this state carry the nonce of the login we started? A used nonce is gone, so it works once."""
+    def _live_nonces(self) -> list[dict]:
+        now = self.clock()
+        found = self.state.get("nonces")
+        entries = [e for e in found if isinstance(e, dict) and isinstance(e.get("n"), str)] \
+            if isinstance(found, list) else []
+        return [e for e in entries if (at := parse_time(e.get("at"))) and now - at < NONCE_LIFETIME]
+
+    def _match_nonce(self, state: str | None) -> str | None:
+        """The nonce of a login we started that this state carries (None: not ours, used up or too old)."""
         parsed = parse_state(state) if state else None
-        saved = self.state.get("nonce")
-        return bool(parsed and saved and hmac.compare_digest(parsed[1].encode(), saved.encode()))
+        if not parsed:
+            return None
+        candidates = [e["n"] for e in self._live_nonces()]
+        if isinstance(self.state.get("nonce"), str):  # old files: one nonce, accepted once
+            candidates.append(self.state["nonce"])
+        return next((n for n in candidates if hmac.compare_digest(parsed[1].encode(), n.encode())), None)
+
+    def _use_nonce(self, nonce: str | None) -> None:
+        if nonce is None:
+            return
+        self.state["nonces"] = [e for e in self._live_nonces() if e["n"] != nonce]
+        if self.state.get("nonce") == nonce:
+            self.state.pop("nonce")
+
+    def check_state(self, state: str | None) -> bool:
+        """Does this state carry the nonce of a login we started? A used nonce is gone, so it works once."""
+        return self._match_nonce(state) is not None
 
     async def handle_callback(self, code: str, state: str | None) -> str | None:
         """The callback's code and state. None when logged in, else the problem."""
-        if not self.check_state(state):
+        nonce = self._match_nonce(state)
+        if nonce is None:
             return LOGIN_NEEDED
-        return await self._exchange(code)
+        return await self._exchange(code, nonce)
 
     async def use_pasted(self, pasted: str) -> str | None:
         """Fallback when the callback can't reach the mirror: the owner pastes the address or the code. A code
@@ -119,17 +154,15 @@ class TeslaAuth:
         code, state = parse_pasted(pasted)
         if not code or not self._pasted_is_due(code):
             return None if self.logged_in else LOGIN_NEEDED
-        if state is not None and not self.check_state(state):
+        nonce = self._match_nonce(state) if state is not None else None
+        if state is not None and nonce is None:
             return LOGIN_NEEDED
-        kept = self.state.get("refresh_token")
         self.state["pasted_code"] = code
-        problem = await self._exchange(code)
+        problem = await self._exchange(code, nonce)
         if problem == UNAVAILABLE:
             self.state["pasted_retry_at"] = (self.clock() + timedelta(seconds=PASTED_RETRY_SECONDS)).isoformat()
         else:
             self.state.pop("pasted_retry_at", None)
-        if problem and kept:  # a code that did not work must not log out whoever is logged in
-            self.state["refresh_token"] = kept
         self._save()
         return problem
 
@@ -140,15 +173,18 @@ class TeslaAuth:
         retry_at = parse_time(self.state.get("pasted_retry_at"))
         return retry_at is not None and self.clock() >= retry_at
 
-    async def _exchange(self, code: str) -> str | None:
-        answer, error = await self._token_call({
-            "grant_type": "authorization_code", "client_id": self.client_id, "client_secret": self.client_secret,
-            "code": code, "audience": self.audience, "redirect_uri": self.redirect_uri})
-        problem = self._take(answer, error)
-        if problem != UNAVAILABLE:  # Tesla saw the code: the login nonce is used up
-            self.state.pop("nonce", None)
-            self._save()
-        return problem
+    async def _exchange(self, code: str, nonce: str | None = None) -> str | None:
+        """Swap a login code for tokens. A code Tesla rejects never removes an existing login."""
+        async with self._lock:
+            answer, error = await self._token_call({
+                "grant_type": "authorization_code", "client_id": self.client_id,
+                "client_secret": self.client_secret, "code": code, "audience": self.audience,
+                "redirect_uri": self.redirect_uri})
+            problem = self._take(answer, error, drop_login_on_failure=False)
+            if problem != UNAVAILABLE:  # Tesla saw the code: the login nonce is used up
+                self._use_nonce(nonce)
+                self._save()
+            return problem
 
     # ── tokens ──
     async def _token_call(self, form: dict):
@@ -156,33 +192,45 @@ class TeslaAuth:
         in its fetch cache (a plain file per refresh), and a failure must not hand back an old token answer."""
         return await self.fetch_json(TOKEN_URL, method="POST", max_age=0, cache=False, data=form)
 
-    def _take(self, answer, error) -> str | None:
+    def _take(self, answer, error, drop_login_on_failure: bool) -> str | None:
         """Keep what a token answer gave. The new refresh token is saved BEFORE the access token is usable:
-        refresh tokens are single-use, so losing it on a crash would force a new login."""
+        refresh tokens are single-use, so losing it on a crash would force a new login. Only a failed refresh
+        (drop_login_on_failure) means the login is gone; a failed code exchange leaves an existing one alone."""
         if error in ("offline", "invalid") or (error or "").startswith(("http 5", "http 429")):
             self._save()
             return UNAVAILABLE
         if error or not (answer or {}).get("access_token"):  # 400/401: code old, login revoked or expired
-            self.state.pop("refresh_token", None)
-            self._access = None
+            if drop_login_on_failure:
+                self.state.pop("refresh_token", None)
+                self._access = None
             self._save()
             return LOGIN_NEEDED
         self.state["refresh_token"] = answer.get("refresh_token") or self.state.get("refresh_token")
+        if not drop_login_on_failure:  # a code exchange: this login is for the configured region
+            self.state["audience"] = self.audience
         self._save()
         self._access = (answer["access_token"], self.clock() + timedelta(seconds=answer.get("expires_in", 300) - 60))
         return None
 
+    def _cached_access(self) -> str | None:
+        return self._access[0] if self._access and self.clock() < self._access[1] else None
+
     async def access_token(self) -> tuple[str | None, str | None]:
         """(token, problem): a valid access token, refreshing when the cached one is about to run out."""
-        if self._access and self.clock() < self._access[1]:
-            return self._access[0], None
         if not self.logged_in:
             return None, LOGIN_NEEDED
-        answer, error = await self._token_call({
-            "grant_type": "refresh_token", "client_id": self.client_id,
-            "refresh_token": self.state["refresh_token"]})
-        problem = self._take(answer, error)
-        return (self._access[0], None) if problem is None else (None, problem)
+        if cached := self._cached_access():
+            return cached, None
+        async with self._lock:
+            if cached := self._cached_access():  # a concurrent call refreshed while we waited
+                return cached, None
+            if not self.logged_in:
+                return None, LOGIN_NEEDED
+            answer, error = await self._token_call({
+                "grant_type": "refresh_token", "client_id": self.client_id,
+                "refresh_token": self.state["refresh_token"]})
+            problem = self._take(answer, error, drop_login_on_failure=True)
+            return (self._access[0], None) if problem is None else (None, problem)
 
     def forget_access_token(self) -> None:
         """The API said 401: the cached token was cut short; the next call refreshes."""

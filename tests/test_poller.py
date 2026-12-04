@@ -154,3 +154,28 @@ def test_a_failed_list_or_read_retries_after_600_seconds_and_keeps_the_read_time
     plan = P.plan_retry(NOW, later(100))
     assert plan.next_poll_at == later(600) and plan.next_read_at == later(100)
     assert P.plan_retry(NOW, None).next_read_at is None
+
+
+def test_a_wake_read_still_waits_for_the_failure_backoff_but_not_for_the_parked_suspension():
+    assert due(Schedule(next_read_at=later(900), was_asleep=True)) == NOW  # the 21-minute rest: skipped
+    assert due(Schedule(next_read_at=later(900), was_asleep=True, failures=2)) == later(900)  # a back-off: kept
+
+
+def after(schedule, *, listed_asleep=False, attempted=False, failed=False, problem=None):
+    return P.after_read(NOW, schedule, listed_asleep=listed_asleep, attempted=attempted, failed=failed,
+                        problem=problem, activity=Activity.PARKED, spacing=PLAIN, busy_until=None)[0]
+
+
+def test_a_read_that_made_no_request_keeps_the_wake_mark():
+    woke = Schedule(was_asleep=True)
+    assert after(woke, problem="login_needed").was_asleep is True  # no token: the car still has to be read
+    assert after(woke, problem="rate_limited").was_asleep is True
+    assert after(Schedule(), problem="login_needed").was_asleep is False
+    assert after(woke, attempted=True).was_asleep is False  # a request was sent: the wake is dealt with
+    assert after(Schedule(), listed_asleep=True).was_asleep is True
+
+
+def test_times_in_a_saved_schedule_without_a_zone_are_utc():
+    schedule = Schedule.from_dict({"next_read_at": "2026-06-10T10:45:00", "last_attempt": "2026-06-10T10:00:00"})
+    assert schedule.next_read_at == later(15 * 60) and schedule.last_attempt == later(-30 * 60)
+    assert schedule.sane(NOW, timedelta(days=1)) == schedule  # comparing with an aware `now` works

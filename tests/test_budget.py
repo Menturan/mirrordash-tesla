@@ -155,3 +155,12 @@ def test_only_the_last_three_months_are_kept_and_the_current_one_always(tmp_path
     clock.now = datetime(1970, 1, 1, 1, 0, tzinfo=STHLM)  # a clock far in the past: it counts, but costs no month
     budget.record()
     assert json.loads((tmp_path / "budget.json").read_text())["months"] == {"2026-05": 5, "2026-06": 6, "1970-01": 1}
+
+
+def test_one_bad_month_entry_does_not_reset_the_others_and_counts_never_go_below_zero(tmp_path):
+    (tmp_path / "budget.json").write_text(json.dumps({"months": {
+        "2026-06": 12, "2026-05": "x", "2026-04": None, "2026-03": -5, "2026-02": 1e999, "2026-01": [1]}}))
+    budget = make(tmp_path)
+    assert budget.used == 12
+    assert budget._counts["2026-03"] == 0
+    assert set(budget._counts) == {"2026-06", "2026-03"}

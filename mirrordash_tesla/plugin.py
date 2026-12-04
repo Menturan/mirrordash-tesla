@@ -21,12 +21,12 @@ from .fleet.poller import (
     plan_without_read,
     read_due_at,
 )
-from .fleet.schedule import too_far
+from .fleet.schedule import Schedule, too_far
 from .fleet.source import MAX_WAIT, TeslaSource
 from .hass.source import fetch_state
 from .insurance import InsuranceStore
 from .login import mirror_address, page, qr_svg
-from .parse import parse_date, parse_float, to_km
+from .parse import parse_date, parse_float, parse_positive_int, to_km
 from .state_store import StateStore
 from .units import resolve_unit
 from .vehicle_logic import merge_asleep, pick_vehicle
@@ -34,6 +34,12 @@ from .vehicle_logic import merge_asleep, pick_vehicle
 logger = logging.getLogger("mirrordash.modules.mirrordash_tesla")
 
 PREVIEW_PREFIX = "my_tesla"  # the preview's sample answers belong to this entity prefix
+DEFAULT_MONTHLY_REQUESTS = 4500
+# What a partner problem says, by PartnerProblem.key: English here, translated on the card by "partner_<key>"
+PARTNER_TEXTS = {
+    "no_token": "Could not get a partner token from Tesla ({detail}). Check the client ID and secret.",
+    "refused": "Tesla refused the registration ({detail}). Is your public key reachable at {url} ?",
+}
 
 
 class TeslaModule:
@@ -74,7 +80,7 @@ class TeslaModule:
         self.state, self.next_poll_at = self.store.load()  # last known values survive a restart
         self.schedule = self.store.load_schedule()  # next read, last attempt, was asleep, failures: kept too
         self.problem: str | None = None  # of the last poll: a source.problem, "vehicle_missing" or "no_vehicle"
-        self.partner_problem: str | None = None
+        self.partner_problem = None  # a PartnerProblem while registering the app fails
 
         # ── Sources ── the mirror's fetch_json is added after __init__: every call goes through a lambda
         self.source_kind = config.get("source", "fleet")
@@ -82,8 +88,12 @@ class TeslaModule:
         self.client_secret = config.get("client_secret", "").strip()
         self.domain = config.get("domain", "").strip().removeprefix("https://").strip("/")
         self.vehicle_wanted = config.get("vehicle", "")
+        self.vehicle_key, saved_wanted = self.store.load_vehicle()  # the car the saved values and schedule are of
+        if saved_wanted is not None and saved_wanted != self.vehicle_wanted:  # the Car setting was changed
+            self.state, self.schedule, self.next_poll_at, self.vehicle_key = None, Schedule(), None, None
         self.pasted = config.get("auth_response", "").strip()
-        self.budget = Budget(data_dir, config.get("monthly_requests", 4500), lambda: self.clock(),
+        self.budget = Budget(data_dir, parse_positive_int(config.get("monthly_requests"), DEFAULT_MONTHLY_REQUESTS),
+                             lambda: self.clock(),
                              globals_.get("timezone", "UTC"))
         audience = AUDIENCE_NA if config.get("region", "eu") == "na" else AUDIENCE_EU
         fetch = lambda *args, **kwargs: self.fetch_json(*args, **kwargs)
@@ -114,6 +124,12 @@ class TeslaModule:
     def t(self, key: str, default: str, **values) -> str:
         return self.translate(key, default).format(**values)
 
+    def partner_text(self, problem, translated: bool = True) -> str:
+        """The owner's words for a PartnerProblem (the phone's callback page takes the English ones)."""
+        default = PARTNER_TEXTS.get(problem.key, PARTNER_TEXTS["refused"])
+        values = {"detail": problem.detail, "url": problem.url}
+        return self.t(f"partner_{problem.key}", default, **values) if translated else default.format(**values)
+
     # ── Logging in ──
     def login_address(self) -> str:
         return f"http://{mirror_address()}{self.api_path}/login"
@@ -138,7 +154,8 @@ class TeslaModule:
         self.next_poll_at = None
         self.changed.set()
         if self.partner_problem:
-            return page(f"Logged in to Tesla, but registering your app failed. {self.partner_problem}")
+            return page("Logged in to Tesla, but registering your app failed. "
+                        + self.partner_text(self.partner_problem, translated=False))
         return page("Logged in to Tesla. You can close this page: the mirror shows your car now.")
 
     async def ensure_partner(self, force: bool = False) -> bool:
@@ -147,9 +164,9 @@ class TeslaModule:
         if self.partner.registered(self.domain):
             self.partner_problem = None
             return True
-        retry_at = self.partner.retry_at()
+        retry_at = self.partner.retry_at(self.domain)
         if not force and retry_at and self.clock() < retry_at:
-            self.partner_problem = self.partner.problem()
+            self.partner_problem = self.partner.problem(self.domain)
             return False
         self.partner_problem = await self.partner.ensure(self.domain)
         return self.partner_problem is None
@@ -194,7 +211,9 @@ class TeslaModule:
 
     async def partner_blocker(self) -> str | None:
         if not self.preview and not await self.ensure_partner():
-            return self.message(self.partner_problem or "", "triangle-alert")
+            text = (self.partner_text(self.partner_problem) if self.partner_problem
+                    else self.t("partner_waiting", "Waiting to register the app with Tesla. Trying again soon."))
+            return self.message(text, "triangle-alert")
         return None
 
     def fleet_note(self) -> str | None:
@@ -233,18 +252,27 @@ class TeslaModule:
         self.next_poll_at = plan.next_poll_at
         if self.source.busy_until and self.source.busy_until > self.next_poll_at:
             self.next_poll_at = self.source.busy_until
-        self.store.save(self.state, self.next_poll_at, self.schedule)
+        self.store.save(self.state, self.next_poll_at, self.schedule, self.vehicle_key, self.vehicle_wanted)
 
     async def poll(self, now: datetime) -> Plan:
         """List the cars (free), then read the picked one only when the poller says so."""
         vehicle = await self.pick_listed_vehicle()
         if vehicle is None:
             return plan_retry(now, self.schedule.next_read_at)
+        self.follow_vehicle(vehicle)
         if vehicle.get("state") == "online":
             due = read_due_at(now, self.schedule, self.budget.spacing)
             if now < due:
                 return plan_without_read(now, self.schedule.next_read_at, due)
         return await self.read_vehicle(now, vehicle)
+
+    def follow_vehicle(self, vehicle: dict) -> None:
+        """Another car than the one the saved values belong to (the Car setting changed, or the list's order
+        with it empty): its values and schedule are not this car's, so start afresh and read it at once."""
+        key = vehicle.get("vin") or str(vehicle.get("id"))
+        if self.vehicle_key is not None and self.vehicle_key != key:
+            self.state, self.schedule, self.next_poll_at = None, Schedule(), None
+        self.vehicle_key = key
 
     async def pick_listed_vehicle(self) -> dict | None:
         """The wanted car from the list, or None with self.problem saying why."""
@@ -279,7 +307,7 @@ class TeslaModule:
             note = self.hass_note(problem, prefix)
         else:
             self.state = merge_asleep(state, self.state)
-            self.store.save(self.state, None, self.schedule)
+            self.store.save(self.state, None, self.schedule, self.vehicle_key, self.vehicle_wanted)
         if self.state is None:
             return self.message(note, "cloud-off")
         return self.data_card(note)

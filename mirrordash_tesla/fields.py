@@ -17,7 +17,7 @@ class Field:
 CATALOG: tuple[Field, ...] = (
     Field("status_line", "Status line", True),
     Field("charge_limit", "Charge limit", True),
-    Field("rate", "Charging speed (km/h added)", True),
+    Field("rate", "Charging speed (distance added per hour)", True),
     Field("power", "Charging power", True),
     Field("time_to_full", "Time when fully charged", True),
     Field("locked", "Locked / unlocked", True),

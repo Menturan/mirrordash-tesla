@@ -2,7 +2,7 @@
 same context, which is what the tests rely on."""
 
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from .insurance import InsuranceStore, insurance_status
@@ -12,6 +12,7 @@ from .vehicle import Activity, VehicleState
 LOW_BATTERY = 20  # % below which the card warns
 LOW_PRESSURE_BAR = 2.5  # a tyre below this is drawn in the error colour
 OPEN_PARTS = ("doors", "windows", "trunk", "frunk")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")  # English defaults
 
 
 def _hero_class(dim: bool, charging: bool, low: bool) -> str:
@@ -46,6 +47,15 @@ class CardBuilder:
             return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
         return f"{local.hour:02d}:{local.minute:02d}"
 
+    def moment_text(self, moment: datetime) -> str:
+        """The clock time, with a short date ("Dec 4 09:30", sv "4 dec 09:30") when it is not today here."""
+        local, today = moment.astimezone(self.tz), self.clock().astimezone(self.tz).date()
+        time = self.clock_text(moment)
+        if local.date() == today:
+            return time
+        month = self.t(f"month_{local.month}", MONTHS[local.month - 1])
+        return self.t("date_time", "{month} {day} {time}", month=month, day=local.day, time=time)
+
     def temperature(self, celsius: float) -> str:
         value = celsius * 9 / 5 + 32 if self.fahrenheit else celsius
         return f"{format_number(value, 0, self.language)} °{'F' if self.fahrenheit else ''}"
@@ -68,7 +78,7 @@ class CardBuilder:
     def data(self, state: VehicleState, note: str | None = None) -> dict:
         """The card for `state`; `note` (a problem) replaces the status line and dims the values."""
         if note:  # what is old is not "charging at 7 kW, full at 14:40" any more
-            state = replace(state, charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
+            state = replace(state, charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None, full_at=None)
         charging = state.activity == Activity.CHARGING
         low = state.battery_level is not None and state.battery_level < LOW_BATTERY and not charging
         dim = state.activity == Activity.ASLEEP or bool(note)
@@ -102,7 +112,7 @@ class CardBuilder:
                 "label": self.t("limit", "Limit {n} %", n=limit) if limit else None}
 
     def _footer(self, state: VehicleState) -> dict:
-        updated = (self.t("updated", "Last updated {time}", time=self.clock_text(state.updated_at))
+        updated = (self.t("updated", "Last updated {time}", time=self.moment_text(state.updated_at))
                    if state.updated_at else None)
         api = None
         if self.show_api:
@@ -132,17 +142,14 @@ class CardBuilder:
         parts = [self.t("charging", "Charging")]
         if state.charging_power_kw is not None:
             parts.append(f"{self.number(state.charging_power_kw, 1)} kW")
-        if state.minutes_to_full is not None:
-            parts.append(self.t("full_at", "full {time}", time=self._full_time(state)))
+        if state.full_at is not None:
+            parts.append(self.t("full_at", "full {time}", time=self.clock_text(state.full_at)))
         return " · ".join(parts)
 
     def _asleep_text(self, state: VehicleState) -> str:
         if state.asleep_since:
-            return self.t("asleep_since", "Asleep since {time}", time=self.clock_text(state.asleep_since))
+            return self.t("asleep_since", "Asleep since {time}", time=self.moment_text(state.asleep_since))
         return self.t("asleep", "Asleep")
-
-    def _full_time(self, state: VehicleState) -> str:
-        return self.clock_text(self.clock() + timedelta(minutes=state.minutes_to_full))
 
     def chips(self, state: VehicleState) -> list[dict]:
         chips = (self._lock_chip(state), self._toggle_chip("sentry", state.sentry_on, "eye", "Sentry"),
@@ -173,8 +180,8 @@ class CardBuilder:
         stats = []
         if "power" in show and state.charging_power_kw is not None:
             stats.append((t("label_power", "Power"), f"{self.number(state.charging_power_kw, 1)} kW"))
-        if "time_to_full" in show and state.minutes_to_full is not None:
-            stats.append((t("label_full", "Full"), self._full_time(state)))
+        if "time_to_full" in show and state.full_at is not None:
+            stats.append((t("label_full", "Full"), self.clock_text(state.full_at)))
         if "inside_temp" in show and state.inside_temp_c is not None:
             stats.append((t("label_inside", "Inside"), self.temperature(state.inside_temp_c)))
         if "outside_temp" in show and state.outside_temp_c is not None:

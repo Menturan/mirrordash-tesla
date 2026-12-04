@@ -6,7 +6,7 @@ from dataclasses import replace
 from .vehicle import Activity, Tires, VehicleState
 
 # Charging figures are momentary: after a sleep they would claim the car still charges.
-CHARGING_FIGURES = ("charging_power_kw", "charge_rate_km_per_h", "minutes_to_full")
+CHARGING_FIGURES = ("charging_power_kw", "charge_rate_km_per_h", "minutes_to_full", "full_at")
 
 
 def merge_asleep(new: VehicleState, previous: VehicleState | None) -> VehicleState:
@@ -22,7 +22,7 @@ def merge_asleep(new: VehicleState, previous: VehicleState | None) -> VehicleSta
         (previous.tires.front_left, previous.tires.front_right, previous.tires.rear_left, previous.tires.rear_right),
         strict=True)))
     return replace(new, **values, tires=tires, open_parts=new.open_parts or previous.open_parts,
-                   charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None)
+                   charging_power_kw=None, charge_rate_km_per_h=None, minutes_to_full=None, full_at=None)
 
 
 def pick_vehicle(vehicles: list[dict], wanted: str) -> dict | None:

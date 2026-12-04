@@ -26,7 +26,7 @@ flowchart LR
 
 If the prefix is wrong, the card says `No Tesla found with the prefix …` and suggests prefixes that exist.
 
-**To see "Driving":** Home Assistant ships the car's *Shift state* and *Speed* entities **disabled by default**. Open each in **Settings → Devices & services → Entities** (tick *Show disabled entities* in the filter), then **Settings → Enable**. Without them the card shows *Parked* while you drive. The names may look different between HA versions.
+**To see "Driving":** HA's *Tesla Fleet* and *Teslemetry* integrations ship the car's *Shift state* (and *Speed*) entities **disabled by default**, so the module cannot tell that the car drives. **Enable the *Shift state* entity** (and *Speed* if you like): open it in **Settings → Devices & services → Entities** (tick *Show disabled entities* in the filter), then **Settings → Enable**. Until you do, the card shows *Parked* while you drive. The names may look different between HA versions.
 
 That's all for Home Assistant; the rest of this guide is for the Fleet API.
 
@@ -138,7 +138,7 @@ If your insurance limits the distance per year, set under **Insurance mileage**:
 - **Odometer at start**: the odometer on that day.
 - **Allowed distance per year**.
 
-The last two are in the unit you chose under **Distance unit** (or the mirror's, with *Same as the mirror*). The card then shows how much is left and warns when you drive faster than the allowance lasts. It rolls over to the next year by itself on the start date's anniversary, remembering the odometer then. Leave the start date or the allowed distance empty for no line. It works with both sources.
+The last two are in the unit you chose under **Distance unit** (or the mirror's, with *Same as the mirror*). The card then shows how much is left and warns when you drive faster than the allowance lasts. It rolls over to the next year by itself on the start date's anniversary, remembering the odometer then. Leave the start date, the odometer or the allowed distance empty for no line (a `0` odometer is a value: a new car). It works with both sources.
 
 ## Troubleshooting
 

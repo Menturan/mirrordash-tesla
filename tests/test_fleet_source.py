@@ -168,3 +168,41 @@ async def test_a_408_from_vehicle_data_is_counted_but_offline_and_5xx_are_not():
     await src.read(CAR, None)
     await src.read(CAR, None)
     counter.assert_not_called()
+
+
+def test_starting_counts_as_charging():
+    data = {**DATA["response"], "charge_state": {**DATA["response"]["charge_state"], "charging_state": "Starting"}}
+    assert S.to_state(data, None, NOW).activity == Activity.CHARGING
+
+
+def test_the_time_of_full_charge_is_fixed_when_it_is_read():
+    s = S.to_state(DATA["response"], None, NOW)
+    assert s.full_at == NOW + timedelta(minutes=45)
+    data = {**DATA["response"], "charge_state": {"charging_state": "Disconnected", "minutes_to_full_charge": 0}}
+    assert S.to_state(data, None, NOW).full_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"response": None}, ["a"], "text", {"response": {"a": 1}}, {"response": "x"}])
+async def test_a_malformed_vehicle_list_is_a_problem_not_a_crash(body):
+    src, _, _ = make(Answer(body))
+    assert await src.list_vehicles() is None and src.problem == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_only_dict_items_of_the_vehicle_list_are_kept():
+    src, _, _ = make(Answer({"response": [None, "x", {"id": 1, "vin": "V", "display_name": "T", "state": "online"}]}))
+    assert await src.list_vehicles() == [{"id": 1, "vin": "V", "display_name": "T", "state": "online"}]
+    assert src.problem is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headers", [None, {"Retry-After": "\u00b2"}, {"Retry-After": "x"}])
+async def test_a_429_with_no_or_unusable_retry_after_waits_the_default(headers):
+    clock = Clock()
+    answer = Answer(None, "http 429", headers)
+    if headers is None:
+        answer.headers = None
+    src, _, _ = make(answer, clock=clock)
+    assert await src.list_vehicles() is None
+    assert src.busy_until == NOW + timedelta(seconds=S.DEFAULT_WAIT)

@@ -3,7 +3,7 @@
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs, urlsplit
@@ -751,3 +751,182 @@ async def test_times_left_by_a_wrong_clock_are_treated_as_due(tmp_path):
     module.the_clock.advance(200)
     await module.render()
     assert len(data_calls(module)) == 2
+
+
+# ── Fixes found in review ──
+def translated(module, language):
+    texts = json.loads((Path(plugin.__file__).parent / "translations" / f"{language}.json").read_text())
+    module.translate = lambda key, default=None: texts.get(key, default)
+    return module
+
+
+@pytest.mark.asyncio
+async def test_a_naive_time_in_state_json_does_not_crash_the_render(tmp_path):
+    (tmp_path / "state.json").write_text(json.dumps({
+        "state": {"name": "Bil", "activity": "parked", "battery_level": 50, "updated_at": "2026-06-10T10:00:00"},
+        "next_poll_at": "2026-06-10T10:40:00",
+        "schedule": {"next_read_at": "2026-06-10T10:45:00", "last_attempt": "2026-06-10T10:25:00"}}))
+    module = make_module(tmp_path)
+    shown = await module.render()
+    assert shown["card"]["hero"]["pct"] == "50"
+    assert (tmp_path / "state.json").exists() and module.next_poll_at.tzinfo is not None
+
+
+@pytest.mark.asyncio
+async def test_changing_the_car_drops_the_old_cars_values_and_schedule(tmp_path):
+    tesla = FakeTesla()
+    tesla.vehicles = [{"id": 1, "vin": "VIN1", "display_name": "Min bil", "state": "online"},
+                      {"id": 2, "vin": "VIN2", "display_name": "Andra", "state": "asleep"}]
+    first = make_module(tmp_path)
+    await first.render()
+    assert first.state.battery_level == 68 and first.schedule.next_read_at is not None
+    second = make_module(tmp_path, tesla, clock=first.the_clock, vehicle="VIN2")  # a restart with another car
+    shown = await second.render()
+    assert shown["card"]["hero"]["pct"] == "–"  # not the first car's 68 % under the second's name
+    assert second.state.battery_level is None and second.state.activity is Activity.ASLEEP
+    assert second.schedule.next_read_at is None
+
+
+@pytest.mark.asyncio
+async def test_changing_to_an_online_car_reads_it_at_once(tmp_path):
+    tesla = FakeTesla()
+    tesla.vehicles = [{"id": 1, "vin": "VIN1", "display_name": "Min bil", "state": "online"},
+                      {"id": 2, "vin": "VIN2", "display_name": "Andra", "state": "online"}]
+    first = make_module(tmp_path, tesla)
+    await first.render()
+    tesla.data["response"]["charge_state"]["battery_level"] = 33
+    second = make_module(tmp_path, tesla, clock=first.the_clock, vehicle="VIN2")
+    shown = await second.render()
+    assert shown["card"]["hero"]["pct"] == "33"
+    assert any("/vehicles/2/vehicle_data" in url for url, _ in tesla.calls)
+
+
+@pytest.mark.asyncio
+async def test_the_same_car_after_a_restart_keeps_its_values_and_schedule(tmp_path):
+    first = make_module(tmp_path)
+    await first.render()
+    second = make_module(tmp_path, clock=first.the_clock)
+    await second.render()
+    assert second.state.battery_level == 68 and len(data_calls(second)) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_list_that_puts_another_car_first_is_another_car_even_with_the_setting_empty(tmp_path):
+    first = make_module(tmp_path)
+    await first.render()
+    tesla = FakeTesla()
+    tesla.vehicles = [{"id": 2, "vin": "VIN2", "display_name": "Andra", "state": "asleep"}]
+    second = make_module(tmp_path, tesla, clock=first.the_clock)
+    second.next_poll_at = None  # the poll is due
+    await second.render()
+    assert second.state.battery_level is None and second.vehicle_key == "VIN2"
+
+
+@pytest.mark.asyncio
+async def test_a_file_saved_before_the_car_was_remembered_keeps_its_values(tmp_path):
+    first = make_module(tmp_path)
+    await first.render()
+    saved = json.loads((tmp_path / "state.json").read_text())
+    del saved["vehicle"]
+    (tmp_path / "state.json").write_text(json.dumps(saved))
+    second = make_module(tmp_path, clock=first.the_clock)
+    await second.render()
+    assert second.state.battery_level == 68
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "", "abc", 4500.5, float("inf"), 0, -3, True])
+async def test_a_bad_monthly_requests_setting_falls_back_to_4500(tmp_path, value):
+    module = make_module(tmp_path, monthly_requests=value)
+    assert module.budget.monthly_limit == 4500
+
+
+def test_a_good_monthly_requests_setting_is_used(tmp_path):
+    assert make_module(tmp_path, monthly_requests=1200).budget.monthly_limit == 1200
+    assert make_module(subdir(tmp_path, "b"), monthly_requests="900").budget.monthly_limit == 900
+
+
+@pytest.mark.asyncio
+async def test_a_partner_problem_on_the_card_is_translated(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = translated(make_module(tmp_path, tesla, registered=False), "sv")
+    text = (await module.render())["message"]["text"]
+    assert text.startswith("Tesla nekade registreringen (http 412).") and f"{DOMAIN}/.well-known" in text
+    tesla = FakeTesla()
+    tesla.errors["/token"] = "http 401"
+    module = translated(make_module(subdir(tmp_path, "t"), tesla, registered=False), "sv")
+    assert (await module.render())["message"]["text"].startswith("Kunde inte hämta en partnertoken från Tesla (")
+
+
+@pytest.mark.asyncio
+async def test_the_callback_page_gives_the_partner_problem_in_english(tmp_path):
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    module = translated(make_module(tmp_path, tesla, logged_in=False, registered=False), "sv")
+    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
+    body = (await module.callback(code="c", state=state)).body.decode()
+    assert "Tesla refused the registration (http 412)" in body
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_partner_retry_without_a_known_problem_says_so(tmp_path):
+    module = translated(make_module(tmp_path, registered=False), "sv")
+    module.partner.retry_at = lambda domain=None: NOW + timedelta(minutes=5)
+    module.partner.problem = lambda domain=None: None
+    text = (await module.render())["message"]["text"]
+    assert text == "Väntar på att registrera appen hos Tesla. Försöker igen snart."
+    assert module.tesla.calls == []
+
+
+def card_at(tmp_path, language="en", time_format="24h", **state):
+    module = translated(make_module(tmp_path, globals={"language": language, "timezone": "Europe/Stockholm",
+                                                       "time_format": time_format}), language)
+    module.state = VehicleState(**state)
+    return module.data_card()["card"]
+
+
+def test_a_time_that_is_not_today_gets_a_short_date(tmp_path):
+    long_ago = datetime(2026, 6, 4, 7, 30, tzinfo=UTC)  # 09:30 in Stockholm, six days before NOW
+    assert card_at(tmp_path, "sv", updated_at=long_ago)["footer"]["updated"] == "Senast uppdaterad 4 jun 09:30"
+    assert card_at(subdir(tmp_path, "en"), updated_at=long_ago)["footer"]["updated"] == "Last updated Jun 4 09:30"
+    assert card_at(subdir(tmp_path, "h"), time_format="12h", updated_at=long_ago)["footer"]["updated"] \
+        == "Last updated Jun 4 9:30 AM"
+    asleep = card_at(subdir(tmp_path, "a"), "sv", activity=Activity.ASLEEP, asleep_since=long_ago)
+    assert asleep["status"]["text"] == "Sover sedan 4 jun 09:30"
+
+
+def test_a_time_earlier_today_in_the_mirrors_zone_has_no_date(tmp_path):
+    just_after_midnight_there = datetime(2026, 6, 9, 22, 30, tzinfo=UTC)  # 00:30 on June 10 in Stockholm
+    assert card_at(tmp_path, updated_at=just_after_midnight_there)["footer"]["updated"] == "Last updated 00:30"
+    yesterday_there = datetime(2026, 6, 9, 21, 30, tzinfo=UTC)  # 23:30 on June 9 in Stockholm
+    assert card_at(subdir(tmp_path, "y"), updated_at=yesterday_there)["footer"]["updated"] == "Last updated Jun 9 23:30"
+
+
+@pytest.mark.asyncio
+async def test_the_time_of_full_charge_does_not_move_when_the_card_is_redrawn(tmp_path):
+    module = make_module(tmp_path)
+    first = (await module.render())["card"]
+    module.the_clock.advance(120)  # a redraw, not a new read
+    again = module.data_card()["card"]
+    assert first["status"] == again["status"] and first["stats"] == again["stats"]
+    assert "14:40" in again["status"]["text"]
+
+
+def test_charging_figures_and_the_full_time_are_dropped_when_asleep_or_noted(tmp_path):
+    charging = VehicleState(activity=Activity.CHARGING, minutes_to_full=30, full_at=NOW + timedelta(minutes=30))
+    slept = merge_asleep(VehicleState(activity=Activity.ASLEEP), charging)
+    assert slept.full_at is None and slept.minutes_to_full is None
+    module = translated(make_module(tmp_path), "en")
+    module.state = charging
+    card = module.data_card("Can't reach Tesla")["card"]
+    assert card["stats"] == [] or all(s["label"] != "Full" for s in card["stats"])
+
+
+@pytest.mark.asyncio
+async def test_an_empty_odometer_at_start_means_no_insurance_row_but_zero_is_zero(tmp_path):
+    base = {"insurance_start": "2026-01-01", "insurance_allowed": 15000}
+    assert (await make_module(tmp_path, **base).render())["card"]["insurance"] is None
+    assert (await make_module(subdir(tmp_path, "e"), insurance_odometer="", **base).render())["card"]["insurance"] is None
+    shown = await make_module(subdir(tmp_path, "z"), insurance_odometer=0, **base).render()
+    assert shown["card"]["insurance"]["ahead"] is True  # 18 420 km driven since 0

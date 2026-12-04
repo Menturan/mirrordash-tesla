@@ -47,7 +47,7 @@ def to_state(data: dict, previous: VehicleState | None, now: datetime) -> Vehicl
     vehicle, drive = data.get("vehicle_state") or {}, data.get("drive_state") or {}
     if drive.get("shift_state") in ("D", "R", "N"):
         activity = Activity.DRIVING
-    elif charge.get("charging_state") == "Charging":
+    elif charge.get("charging_state") in ("Charging", "Starting"):
         activity = Activity.CHARGING
     else:
         activity = Activity.PARKED
@@ -56,6 +56,7 @@ def to_state(data: dict, previous: VehicleState | None, now: datetime) -> Vehicl
         ("doors", ("df", "dr", "pf", "pr")), ("windows", ("fd_window", "fp_window", "rd_window", "rp_window")),
         ("trunk", ("rt",)), ("frunk", ("ft",))) if any(vehicle.get(k) for k in keys))
     version = vehicle.get("car_version")
+    minutes = charge.get("minutes_to_full_charge") if charging else None
     return VehicleState(
         activity=activity,
         name=data.get("display_name") or vehicle.get("vehicle_name") or (previous.name if previous else None),
@@ -64,7 +65,8 @@ def to_state(data: dict, previous: VehicleState | None, now: datetime) -> Vehicl
         charge_limit=charge.get("charge_limit_soc"),
         charging_power_kw=charge.get("charger_power") if charging else None,
         charge_rate_km_per_h=_km(charge.get("charge_rate")) if charging else None,
-        minutes_to_full=charge.get("minutes_to_full_charge") if charging else None,
+        minutes_to_full=minutes,
+        full_at=None if minutes is None else now + timedelta(minutes=minutes),
         locked=vehicle.get("locked"),
         open_parts=open_parts,
         inside_temp_c=climate.get("inside_temp"),
@@ -105,8 +107,8 @@ class TeslaSource:
         if error == "rejected" and self.on_unauthorized:
             self.on_unauthorized()
         if error == "http 429":
-            after = getattr(answer, "headers", {}).get("Retry-After", "")
-            wait = min(int(after) if after.isdigit() else DEFAULT_WAIT, MAX_WAIT)
+            after = (getattr(answer, "headers", None) or {}).get("Retry-After", "")
+            wait = min(int(after) if after.isascii() and after.isdigit() else DEFAULT_WAIT, MAX_WAIT)
             self.busy_until = self.clock() + timedelta(seconds=wait)
         # on an error fetch_json's data is the last good answer: not this call's, so never use it
         return (None if error else data), error
@@ -127,8 +129,13 @@ class TeslaSource:
         if error == "no_token":
             return None
         self._set_problem(error)
-        return [{k: v.get(k) for k in ("id", "vin", "display_name", "state")}
-                for v in data.get("response", [])] if data else None
+        if not data:
+            return None
+        items = data.get("response") if isinstance(data, dict) else None
+        if not isinstance(items, list):  # not Tesla's answer: a problem, not a crash
+            self.problem = "unavailable"
+            return None
+        return [{k: v.get(k) for k in ("id", "vin", "display_name", "state")} for v in items if isinstance(v, dict)]
 
     async def read(self, vehicle: dict, previous: VehicleState | None) -> VehicleState:
         """The car's state; on any problem the previous one (self.problem says why). Asks vehicle_data only

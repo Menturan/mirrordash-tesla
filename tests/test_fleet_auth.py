@@ -45,7 +45,8 @@ async def test_callback_exchanges_code_and_saves_refresh_token(tmp_path):
     assert f.call_args.args[0] == A.TOKEN_URL
     assert form == {"grant_type": "authorization_code", "client_id": "cid", "client_secret": "sec", "code": "code1",
                     "audience": A.AUDIENCE_EU, "redirect_uri": "https://example.org/cb"}
-    assert saved(tmp_path)["refresh_token"] == "ref1" and "nonce" not in saved(tmp_path)
+    assert saved(tmp_path)["refresh_token"] == "ref1" and saved(tmp_path)["nonces"] == []
+    assert saved(tmp_path)["audience"] == A.AUDIENCE_EU
     assert stat.S_IMODE(os.stat(tmp_path / "token.json").st_mode) == 0o600
     assert await a.access_token() == ("acc1", None)
 
@@ -187,7 +188,7 @@ def test_a_broken_token_file_means_logged_out_and_saving_leaves_no_temp_file(tmp
     a = make(tmp_path, fetch())
     assert not a.logged_in
     a.start_login("http://m/cb")
-    assert "nonce" in saved(tmp_path) and not (tmp_path / "token.json.tmp").exists()
+    assert saved(tmp_path)["nonces"] and not (tmp_path / "token.json.tmp").exists()
     assert stat.S_IMODE(os.stat(tmp_path / "token.json").st_mode) == 0o600
 
 
@@ -204,3 +205,110 @@ async def test_no_token_call_lets_the_mirror_cache_its_answer(tmp_path):
     grants = [c.kwargs["data"]["grant_type"] for c in f.await_args_list]
     assert grants == ["authorization_code", "refresh_token", "client_credentials"]
     assert all(c.kwargs["cache"] is False for c in f.await_args_list)
+
+
+def state_of(url):
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["state"][0]
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_callback_code_keeps_an_existing_login(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "keep"}))
+    a = make(tmp_path, fetch(Answer(None, "http 400")))
+    state = state_of(a.start_login("http://m/cb"))
+    assert await a.handle_callback("junk", state) == A.LOGIN_NEEDED
+    assert a.logged_in and saved(tmp_path)["refresh_token"] == "keep"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_refresh_drops_the_login_but_a_failed_exchange_does_not(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r"}))
+    a = make(tmp_path, fetch(Answer(None, "http 400")))
+    assert await a.access_token() == (None, A.LOGIN_NEEDED) and not a.logged_in
+
+
+@pytest.mark.asyncio
+async def test_parallel_logins_all_work_once(tmp_path):
+    f = fetch(Answer(TOKENS), Answer({**TOKENS, "refresh_token": "ref2"}))
+    a = make(tmp_path, f)
+    s1, s2 = state_of(a.start_login("http://m/cb")), state_of(a.start_login("http://m/cb"))
+    assert await a.handle_callback("c1", s1) is None
+    assert await a.handle_callback("c1", s1) == A.LOGIN_NEEDED  # used up
+    assert await a.handle_callback("c2", s2) is None and f.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_nonce_expires_after_15_minutes_and_at_most_5_are_kept(tmp_path):
+    clock = Clock()
+    f = fetch(Answer(TOKENS))
+    a = make(tmp_path, f, clock)
+    old = state_of(a.start_login("http://m/cb"))
+    clock.advance(15 * 60 + 1)
+    assert await a.handle_callback("c", old) == A.LOGIN_NEEDED
+    f.assert_not_called()
+    states = [state_of(a.start_login("http://m/cb")) for _ in range(7)]
+    assert len(saved(tmp_path)["nonces"]) == 5
+    assert a.check_state(states[-1]) and not a.check_state(states[0])
+
+
+@pytest.mark.asyncio
+async def test_an_old_file_with_a_single_nonce_is_accepted_once(tmp_path):
+    state = A.make_state("http://m/cb")
+    (tmp_path / "token.json").write_text(json.dumps({"nonce": A.parse_state(state)[1]}))
+    f = fetch(Answer(TOKENS))
+    a = make(tmp_path, f)
+    assert await a.handle_callback("c", state) is None
+    assert await a.handle_callback("c", state) == A.LOGIN_NEEDED and "nonce" not in saved(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_a_login_for_another_region_needs_a_new_login_without_calling_tesla(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r", "audience": A.AUDIENCE_NA}))
+    f = fetch()
+    a = make(tmp_path, f)  # configured for EU
+    assert not a.logged_in and await a.access_token() == (None, A.LOGIN_NEEDED)
+    f.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_old_file_without_audience_counts_as_matching(tmp_path):
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r"}))
+    assert make(tmp_path, fetch()).logged_in
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_refresh_uses_the_rotated_token_and_one_call(tmp_path):
+    import asyncio
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r0"}))
+    calls = []
+
+    async def slow(url, **kw):
+        calls.append(kw["data"].get("refresh_token"))
+        await asyncio.sleep(0)
+        return Answer({"access_token": "acc", "refresh_token": "r1", "expires_in": 600})
+
+    a = make(tmp_path, slow)
+    results = await asyncio.gather(a.access_token(), a.access_token(), a.access_token())
+    assert results == [("acc", None)] * 3 and calls == ["r0"]
+
+
+@pytest.mark.asyncio
+async def test_an_exchange_and_a_refresh_never_overlap(tmp_path):
+    import asyncio
+    (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "r0"}))
+    events = []
+
+    async def slow(url, **kw):
+        grant = kw["data"]["grant_type"]
+        events.append(("start", grant, kw["data"].get("refresh_token")))
+        await asyncio.sleep(0)
+        events.append(("end", grant, None))
+        return Answer({"access_token": "acc", "refresh_token": "r-" + grant, "expires_in": 600})
+
+    a = make(tmp_path, slow)
+    state = state_of(a.start_login("http://m/cb"))
+    await asyncio.gather(a.handle_callback("c", state), a.access_token())
+    kinds = [e[0] for e in events]
+    assert kinds[:2] != ["start", "start"] and kinds == ["start", "end"] * (len(kinds) // 2)
+    # a refresh that runs after the exchange never presents the token the exchange replaced
+    assert ("start", "refresh_token", "r0") not in events[2:]

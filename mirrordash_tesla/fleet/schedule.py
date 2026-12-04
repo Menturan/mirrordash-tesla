@@ -1,14 +1,16 @@
 """What the poller remembers between polls (and across restarts): saved in state.json by StateStore."""
 
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 
 def parse_time(text) -> datetime | None:
+    """An ISO time as an aware datetime; one written without a zone is taken as UTC (the module writes UTC)."""
     try:
-        return datetime.fromisoformat(text) if text else None
+        moment = datetime.fromisoformat(text) if text else None
     except (TypeError, ValueError):
         return None
+    return moment.replace(tzinfo=UTC) if moment and moment.tzinfo is None else moment
 
 
 @dataclass(frozen=True)

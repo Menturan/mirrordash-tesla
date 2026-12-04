@@ -27,6 +27,8 @@ def save(path: str | None, data: dict, private: bool = False) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o666)
         with os.fdopen(fd, "w", encoding="utf-8") as file:
             json.dump(data, file)
+            file.flush()
+            os.fsync(file.fileno())  # a power cut must not leave an empty file behind the rename
         os.replace(tmp, path)
     except OSError:
         return False

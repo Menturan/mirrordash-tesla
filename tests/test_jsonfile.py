@@ -48,3 +48,25 @@ def test_failed_write_leaves_the_old_file_intact(tmp_path, monkeypatch):
 
 def test_unwritable_folder_returns_false(tmp_path):
     assert jsonfile.save(str(tmp_path / "no-such-dir" / "a.json"), {}) is False
+
+
+def test_the_temp_file_is_synced_before_the_rename(tmp_path, monkeypatch):
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(os, "fsync", lambda fd: (events.append("fsync"), real_fsync(fd))[1])
+    monkeypatch.setattr(os, "replace", lambda a, b: (events.append("replace"), real_replace(a, b))[1])
+    assert jsonfile.save(str(tmp_path / "a.json"), {"x": 1}) is True
+    assert events == ["fsync", "replace"]
+
+
+def test_a_failing_fsync_returns_false_and_keeps_the_old_file(tmp_path, monkeypatch):
+    path = str(tmp_path / "a.json")
+    jsonfile.save(path, {"old": True})
+
+    def broken(fd):
+        raise OSError("io error")
+
+    monkeypatch.setattr(os, "fsync", broken)
+    assert jsonfile.save(path, {"new": True}) is False
+    monkeypatch.undo()
+    assert jsonfile.load(path) == {"old": True}

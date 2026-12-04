@@ -59,7 +59,7 @@ def make_module(tmp_path, tesla=None, logged_in=True, registered=True, clock=Non
     if logged_in:
         (tmp_path / "token.json").write_text(json.dumps({"refresh_token": "refresh"}))
     if registered:
-        (tmp_path / "partner.json").write_text(json.dumps({"domain": DOMAIN, "audience": AUDIENCE_EU}))
+        (tmp_path / "partner.json").write_text(json.dumps({"domain": DOMAIN, "audience": AUDIENCE_EU, "client_id": "id"}))
     clock = clock or Clock()
     module = TeslaModule({**SETTINGS, "data_dir": str(tmp_path), **settings}, clock=clock)
     module.render_template = MagicMock(side_effect=lambda name, **context: context)  # returns what the template gets

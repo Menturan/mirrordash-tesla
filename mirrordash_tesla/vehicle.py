@@ -39,7 +39,8 @@ class VehicleState:
     charge_limit: int | None = None  # %
     charging_power_kw: float | None = None
     charge_rate_km_per_h: float | None = None  # range added per hour while charging
-    minutes_to_full: int | None = None  # to the charge limit
+    minutes_to_full: int | None = None  # to the charge limit, when it was read
+    full_at: datetime | None = None  # when the charge limit is reached: read time + minutes_to_full (aware, UTC)
     locked: bool | None = None
     open_parts: tuple[str, ...] = ()  # "doors", "windows", "trunk", "frunk" that are open
     inside_temp_c: float | None = None

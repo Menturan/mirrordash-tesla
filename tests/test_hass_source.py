@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -99,7 +99,8 @@ def test_charging_values_and_minutes_to_full_from_the_clock():
 
 
 def test_time_to_full_in_the_past_is_zero():
-    state, _ = read(car(**{"sensor.time_to_full_charge": ent(f"sensor.{P}_time_to_full_charge", "2026-06-10T08:00:00+00:00")}))
+    state, _ = read(car(**{"sensor.time_to_full_charge": ent(f"sensor.{P}_time_to_full_charge", "2026-06-10T08:00:00+00:00"),
+                           "sensor.charging": ent(f"sensor.{P}_charging", "charging")}))
     assert state.minutes_to_full == 0
 
 
@@ -187,3 +188,18 @@ async def test_fetch_state_passes_errors_on(error):
     fetch_json = AsyncMock(return_value=(None, error))
     state, problem = await fetch_state(fetch_json, "http://ha", "tok", P, None, NOW)
     assert state is None and problem.key == error
+
+
+def test_charging_figures_only_while_charging():
+    figures = {
+        "sensor.charger_power": ent(f"sensor.{P}_charger_power", "0", "kW"),
+        "sensor.charge_rate": ent(f"sensor.{P}_charge_rate", "0", "km/h"),
+        "sensor.time_to_full_charge": ent(f"sensor.{P}_time_to_full_charge", "2026-06-10T09:00:00+00:00"),
+    }
+    state, _ = read(car(**figures))  # parked: Home Assistant reports zeros and stale times
+    assert state.activity is Activity.PARKED
+    assert (state.charging_power_kw, state.charge_rate_km_per_h, state.minutes_to_full, state.full_at) == (None,) * 4
+    charging = ent(f"sensor.{P}_charging", "charging")
+    state, _ = read(car(**{**figures, "sensor.charging": charging}))
+    assert state.activity is Activity.CHARGING and state.charging_power_kw == 0
+    assert state.minutes_to_full == 30 and state.full_at == NOW + timedelta(minutes=30)

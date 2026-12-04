@@ -42,13 +42,16 @@ class Budget:
     def _load(self) -> dict[str, int]:
         """{"2026-06": 812, ...}; the old {"month", "used"} format is read too."""
         data = jsonfile.load(self.path)
-        try:
-            months = data.get("months")
-            if isinstance(months, dict):
-                return {str(k): int(v) for k, v in months.items()}
-            return {str(data["month"]): int(data["used"])}
-        except (ValueError, KeyError, TypeError):
-            return {}
+        months = data.get("months")
+        if not isinstance(months, dict):
+            months = {data["month"]: data["used"]} if "month" in data and "used" in data else {}
+        counts = {}
+        for month, used in months.items():  # one bad entry is skipped, never the whole file
+            try:
+                counts[str(month)] = max(int(used), 0)
+            except (ValueError, TypeError, OverflowError):
+                continue
+        return counts
 
     def _save(self) -> None:
         """Keeps the current month and the latest others, `KEEP_MONTHS` in all."""

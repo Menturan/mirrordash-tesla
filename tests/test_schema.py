@@ -43,3 +43,23 @@ def test_the_settings_defaults():
     assert PROPS["region"]["default"] == "eu" and SCHEMA["preferred_width"] == "28rem"
     assert PROPS["client_secret"]["format"] == "password" and PROPS["token"]["format"] == "password"
     assert PROPS["auth_response"]["format"] == "password" and PROPS["url"]["format"] == "lan-url"
+
+
+def test_the_login_needs_the_mirror_that_can_skip_the_fetch_cache():
+    assert SCHEMA["requires_mirrordash"] == "0.21.5"
+
+
+def test_the_odometer_at_start_has_no_default_so_empty_means_not_set():
+    assert "default" not in PROPS["insurance_odometer"]
+
+
+def test_the_charging_speed_title_is_unit_neutral_and_the_swedish_inside_label_is_inne():
+    assert "Charging speed (distance added per hour)" in PROPS["fields"]["items"]["enum_titles"]
+    sv = json.loads((PACKAGE / "translations" / "sv.json").read_text())
+    assert sv["label_inside"] == "Inne"
+
+
+def test_every_month_has_an_abbreviation_in_both_languages():
+    for language in ("en", "sv"):
+        texts = json.loads((PACKAGE / "translations" / f"{language}.json").read_text())
+        assert all(f"month_{n}" in texts for n in range(1, 13)), language
