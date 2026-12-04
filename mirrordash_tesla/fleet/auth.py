@@ -141,7 +141,7 @@ class TeslaAuth:
         return retry_at is not None and self.clock() >= retry_at
 
     async def _exchange(self, code: str) -> str | None:
-        answer, error = await self.fetch_json(TOKEN_URL, method="POST", max_age=0, data={
+        answer, error = await self._token_call({
             "grant_type": "authorization_code", "client_id": self.client_id, "client_secret": self.client_secret,
             "code": code, "audience": self.audience, "redirect_uri": self.redirect_uri})
         problem = self._take(answer, error)
@@ -151,6 +151,11 @@ class TeslaAuth:
         return problem
 
     # ── tokens ──
+    async def _token_call(self, form: dict):
+        """A POST to Tesla's token endpoint. cache=False: the answer holds tokens, so the mirror must not keep it
+        in its fetch cache (a plain file per refresh), and a failure must not hand back an old token answer."""
+        return await self.fetch_json(TOKEN_URL, method="POST", max_age=0, cache=False, data=form)
+
     def _take(self, answer, error) -> str | None:
         """Keep what a token answer gave. The new refresh token is saved BEFORE the access token is usable:
         refresh tokens are single-use, so losing it on a crash would force a new login."""
@@ -173,7 +178,7 @@ class TeslaAuth:
             return self._access[0], None
         if not self.logged_in:
             return None, LOGIN_NEEDED
-        answer, error = await self.fetch_json(TOKEN_URL, method="POST", max_age=0, data={
+        answer, error = await self._token_call({
             "grant_type": "refresh_token", "client_id": self.client_id,
             "refresh_token": self.state["refresh_token"]})
         problem = self._take(answer, error)
@@ -185,7 +190,7 @@ class TeslaAuth:
 
     async def partner_token(self) -> tuple[str | None, str | None]:
         """(token, problem) for registering the app (client_credentials); used once, so not cached."""
-        answer, error = await self.fetch_json(TOKEN_URL, method="POST", max_age=0, data={
+        answer, error = await self._token_call({
             "grant_type": "client_credentials", "client_id": self.client_id, "client_secret": self.client_secret,
             "scope": SCOPE, "audience": self.audience})
         if error or not (answer or {}).get("access_token"):

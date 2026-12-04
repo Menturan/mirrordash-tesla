@@ -189,3 +189,18 @@ def test_a_broken_token_file_means_logged_out_and_saving_leaves_no_temp_file(tmp
     a.start_login("http://m/cb")
     assert "nonce" in saved(tmp_path) and not (tmp_path / "token.json.tmp").exists()
     assert stat.S_IMODE(os.stat(tmp_path / "token.json").st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_no_token_call_lets_the_mirror_cache_its_answer(tmp_path):
+    """Token answers hold secrets: the mirror's fetch cache would keep them in plain files."""
+    f = fetch(Answer(TOKENS), Answer(TOKENS), Answer(TOKENS))
+    a = make(tmp_path, f)
+    a.state["nonce"] = A.parse_state(state := A.make_state("http://m/cb"))[1]
+    await a.handle_callback("code1", state)
+    a.forget_access_token()
+    await a.access_token()
+    await a.partner_token()
+    grants = [c.kwargs["data"]["grant_type"] for c in f.await_args_list]
+    assert grants == ["authorization_code", "refresh_token", "client_credentials"]
+    assert all(c.kwargs["cache"] is False for c in f.await_args_list)
