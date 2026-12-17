@@ -21,10 +21,10 @@ flowchart LR
 
 1. In Home Assistant, make sure the **Tesla Fleet** or **Teslemetry** integration is set up and shows your car.
 2. Create a token: your profile (bottom left in HA) → **Security** → **Long-lived access tokens** → **Create token**. Copy it.
-3. Find the car's entity prefix: open **Settings → Devices & services → Entities** and search for `battery level`. An entity id like `sensor.my_tesla_battery_level` has the prefix `my_tesla`.
-4. On the mirror's admin page, open **Modules → Tesla** and set **Data from** to *Home Assistant*, then fill in **Home Assistant address** (for example `http://homeassistant.local:8123`), **Access token** and **Entity prefix**. Save.
+3. Optional: find the car's entity prefix. Open **Settings → Devices & services → Entities** and search for `battery level`. An entity id like `sensor.my_tesla_battery_level` has the prefix `my_tesla`.
+4. On the mirror's admin page, open **Modules → Tesla** and set **Data from** to *Home Assistant*, then fill in **Home Assistant address** (for example `http://homeassistant.local:8123`) and **Access token**. Save.
 
-If the prefix is wrong, the card says `No Tesla found with the prefix …` and suggests prefixes that exist.
+The **Entity prefix** is optional. Empty takes the only car in Home Assistant. With several cars the card lists them (`Several cars in Home Assistant: set the entity prefix to one of …`); set the prefix to one of them. With none it says `No Tesla found in Home Assistant.` If a prefix you set is wrong, the card says `No Tesla found with the prefix …` and suggests prefixes that exist.
 
 **To see "Driving":** HA's *Tesla Fleet* and *Teslemetry* integrations ship the car's *Shift state* (and *Speed*) entities **disabled by default**, so the module cannot tell that the car drives. **Enable the *Shift state* entity** (and *Speed* if you like): open it in **Settings → Devices & services → Entities** (tick *Show disabled entities* in the filter), then **Settings → Enable**. Until you do, the card shows *Parked* while you drive. The names may look different between HA versions.
 
@@ -35,6 +35,8 @@ That's all for Home Assistant; the rest of this guide is for the Fleet API.
 ### 1. Pick a web address
 
 Tesla only accepts apps whose public key is served from a web address you control. This guide uses GitHub Pages (free): `https://<username>.github.io`. Any HTTPS domain works too, if you can put files at its root. Write `<domain>` below for the address without `https://`, for example `yourname.github.io`.
+
+You need a free GitHub account. Do step 3 first if you don't have the web address yet: the Tesla app in step 2 asks for it.
 
 ### 2. Create a Tesla developer app
 
@@ -48,29 +50,28 @@ Tesla only accepts apps whose public key is served from a web address you contro
 
 The module only reads data. Don't tick scopes for commands or charging.
 
-### 3. Make a key pair
+### 3. Make your site
 
-Tesla wants your app's public key. Make a pair with `openssl` (Linux, macOS, or Git Bash/WSL on Windows):
+1. Open the template: [github.com/Menturan/mirrordash-tesla-pages](https://github.com/Menturan/mirrordash-tesla-pages). Click **Use this template → Create a new repository**.
+2. Name the repository exactly `<username>.github.io` and make it **public**. Create it.
+3. If GitHub Pages is not on yet: in the repository, **Settings → Pages**, set the source to *Deploy from a branch*, branch `main`, folder `/ (root)`. Wait a minute or two for it to publish.
+
+On another HTTPS domain: on the template page choose **Code → Download ZIP** and put its files at the root of your site, hidden ones too.
+
+### 4. Make and publish your key
+
+1. Open `https://<username>.github.io/keygen.html` and click **Make my key**. The key is made in your browser; nothing is sent anywhere.
+2. Click **Copy**, then **Open the key file on GitHub**. Select everything in the file, paste your public key over it and **Commit changes**.
+3. Wait a minute or two, then open `https://<username>.github.io/.well-known/appspecific/com.tesla.3p.public-key.pem`. It must show `-----BEGIN PUBLIC KEY-----`.
+
+The private key is optional. The page can download it as `private-key.pem`. The module only reads data and does not need it; keep it somewhere safe if you save it, and **never upload it**.
+
+If you prefer `openssl` (or use your own domain), make the pair yourself and put the public key in `.well-known/appspecific/com.tesla.3p.public-key.pem` under the same file name:
 
 ```bash
 openssl ecparam -name prime256v1 -genkey -noout -out private-key.pem
 openssl ec -in private-key.pem -pubout -out public-key.pem
 ```
-
-- `public-key.pem` is what you publish.
-- `private-key.pem` stays with you. **Never upload it.** The module only reads data and does not need it; keep it somewhere safe in case you later use the same app for other things.
-
-### 4. Host the public key
-
-With GitHub Pages (recommended):
-
-1. On GitHub, create a **public** repository named exactly `<username>.github.io`.
-2. Copy the contents of this module's [`pages-template/`](../pages-template) folder into it, including the hidden `.nojekyll` file and the `.well-known` folder.
-3. Replace `.well-known/appspecific/com.tesla.3p.public-key.pem` with your `public-key.pem` (keep the file name `com.tesla.3p.public-key.pem`).
-4. Commit and push. In the repository: **Settings → Pages**, set the source to *Deploy from a branch*, branch `main`, folder `/ (root)`. Wait a minute or two for it to publish.
-5. Check that `https://<username>.github.io/.well-known/appspecific/com.tesla.3p.public-key.pem` opens in your browser and shows `-----BEGIN PUBLIC KEY-----`.
-
-On any other HTTPS domain: put the same files at the root, so that the address from step 5 works there. The `.nojekyll` file is for GitHub only.
 
 `callback.html` is the page Tesla sends your phone to after login (`https://<domain>/callback`; GitHub Pages serves `callback.html` for `/callback`). It passes the browser on to your mirror, but only to the mirror's own callback address (`/api/modules/<name>/callback`) on a home network, never to an outside address or another page.
 
@@ -81,21 +82,27 @@ On the mirror's admin page, open **Modules → Tesla**, keep **Data from** at *T
 | Setting | Value |
 | :--- | :--- |
 | Client ID / Client secret | From step 2. |
-| Domain | `<domain>`, e.g. `yourname.github.io`, without `https://`. |
+| Domain | `<domain>`, e.g. `yourname.github.io`. Any form works (`https://yourname.github.io/`, `Yourname.GitHub.io`): only the host is used. |
 | Region | *Europe, Middle East and Africa* or *North America and Asia-Pacific*: the one your Tesla account belongs to. |
 | Car | Optional: the car's VIN or name. Blank means the first car on the account. |
 | Requests per month | Leave at 4500 (see Costs). |
 
-Save. The card now shows **Log in** with a QR code and an address.
+Save. The card first checks that your public key is reachable. If it isn't, it says so instead of showing **Log in**:
+
+- `No public key at … yet`: the file is missing. On GitHub Pages check that `.nojekyll` is there.
+- `The file at … is not a public key yet`: it still holds the placeholder. Paste your key (step 4).
+- `Can't reach <domain> to check the public key`: the mirror can't open your site. Check the **Domain** and the mirror's internet.
+
+When the key is found, the card shows **Log in** with a QR code and an address.
 
 ### 6. Log in (once)
 
-1. With a phone on the **home network**, scan the card's QR code (or type the address under *Or open*, `http://<the mirror's address>/api/modules/<instance>/login`).
+1. With a phone on the **home network** (the login address and the callback only work from there; on mobile data you get `The Tesla login only works from your home network`), scan the card's QR code (or type the address under *Or open*, `http://<the mirror's address>/api/modules/<instance>/login`).
 2. Log in to Tesla and accept.
 3. Tesla sends the phone to `https://<domain>/callback`, which forwards it to the mirror. The phone shows a short page that says the login worked.
-4. The module registers your app with Tesla once, by itself. If that fails the page and the card say so; check the public key address from step 4.5.
+4. The module registers your app with Tesla once, by itself. If that fails the page and the card say so; check the public key address from step 4.
 
-**If the forwarding does not work** (a phone on mobile data, a private DNS, a browser that blocks the hop): the callback page shows the full address with a **Copy** button. Paste it into **Login address or code** in the module's settings and save. The module logs in from it and then ignores it, so you can leave it or clear it.
+**If the forwarding does not work** (a private DNS, a browser that blocks the hop): the callback page shows the full address with a **Copy** button. Paste it into **Login address or code** in the module's settings and save. The module logs in from it and then ignores it, so you can leave it or clear it.
 
 The login is kept on the mirror and refreshes itself. If Tesla ever asks again (the card shows **Log in**), repeat this step.
 
@@ -145,6 +152,10 @@ The last two are in the unit you chose under **Distance unit** (or the mirror's,
 | What you see | Likely cause and fix |
 | :--- | :--- |
 | Tesla's login page says *redirect URI mismatch* (or similar) | **Allowed redirect URI** in the Tesla app must be exactly `https://<domain>/callback`, and **Domain** in the module the same `<domain>`. |
+| `No public key at … yet` | The key file isn't published. Open the address in a browser. On GitHub Pages check that `.nojekyll` is in the repository and that Pages is on (step 3). |
+| `The file at … is not a public key yet` | The file still holds the placeholder. Open `/keygen.html` on your site and paste the key into it (step 4). |
+| `Can't reach <domain> to check the public key` | The mirror can't open your site. Check **Domain** for typos and the mirror's internet. |
+| `The Tesla login only works from your home network` | You opened the login address from outside, for example on mobile data. Join the home Wi-Fi and scan the QR code again. |
 | `Tesla refused the registration` / the card says to check the public key | The key isn't reachable. Open `https://<domain>/.well-known/appspecific/com.tesla.3p.public-key.pem` in a browser. On GitHub Pages a missing `.nojekyll` file is the usual cause (it hides `.well-known`). Also check the file really holds your public key, not the placeholder. The module retries after 10 minutes, then less and less often, up to once a day. |
 | `Tesla did not accept the client ID and secret` | Wrong **Client ID**/**Client secret**, or the app isn't approved yet. |
 | `Can't reach Tesla to register the app` | The mirror's internet or Tesla's servers. It tries again later, after 10 minutes at first and then less and less often. |
@@ -153,7 +164,9 @@ The last two are in the unit you chose under **Distance unit** (or the mirror's,
 | *Can't reach Tesla* | The mirror's internet or Tesla's servers. The card shows the last known values and retries. |
 | *No car named or with VIN …* | **Car** doesn't match; clear it to take the first car. |
 | Login shows an error on the callback page | Start again from the QR code; a login address works once. |
-| *No Tesla found with the prefix …* (Home Assistant) | The prefix is wrong; the card suggests ones that exist. |
+| *No Tesla found with the prefix …* (Home Assistant) | The prefix is wrong; the card suggests ones that exist. Or clear it to take the only car. |
+| *Several cars in Home Assistant: set the entity prefix to one of …* | Pick one of the listed prefixes. |
+| *No Tesla found in Home Assistant.* | The Tesla Fleet or Teslemetry integration shows no car yet. Check section A, step 1. |
 | *Home Assistant rejected the token* | Make a new long-lived token. |
 | Always *Parked*, never *Driving* (Home Assistant) | Enable the disabled *Shift state* and *Speed* entities (section A). |
 
