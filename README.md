@@ -29,7 +29,7 @@ The time of full charge is fixed when the car is read, so it does not drift whil
 - **Tesla Fleet API**: the mirror asks Tesla directly. Needs a free Tesla developer app and a public key on a web address of yours (GitHub Pages works). One-time login with your phone.
 - **Home Assistant**: reads the entities of HA's *Tesla Fleet* or *Teslemetry* integration. Needs only HA's address and a long-lived token; the entity prefix is only needed when HA has several cars. HA's integrations disable the *Shift state* (and *Speed*) entities by default, so driving is never detected: enable the *Shift state* entity to see *Driving*, otherwise the card shows *Parked*.
 
-Step by step: **[docs/SETUP.md](docs/SETUP.md)**. The `pages-template/` folder holds the files for the web address.
+Step by step: **[docs/SETUP.md](docs/SETUP.md)**. The files for the web address are in the template repository [mirrordash-tesla-pages](https://github.com/Menturan/mirrordash-tesla-pages).
 
 ## Units
 
