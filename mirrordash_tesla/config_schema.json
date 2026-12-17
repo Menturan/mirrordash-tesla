@@ -49,13 +49,13 @@
       "type": "string",
       "default": "",
       "title": "Domain",
-      "description": "Where your public key is hosted, e.g. yourname.github.io (GitHub Pages is free).",
+      "description": "Where your public key is hosted.",
+      "help": "For example yourname.github.io (GitHub Pages is free).\n\nTesla only accepts apps whose public key is served from a domain you control. docs/SETUP.md in the module's repository walks through GitHub Pages step by step.",
       "show_if": {
         "source": [
           "fleet"
         ]
       },
-      "help": "Tesla only accepts apps whose public key is served from a domain you control. docs/SETUP.md in the module's repository walks through GitHub Pages step by step.",
       "group": "Tesla Fleet API"
     },
     "region": {
@@ -82,7 +82,8 @@
       "type": "string",
       "default": "",
       "title": "Car",
-      "description": "Optional: the car's VIN or name. Blank: the first car on the account.",
+      "description": "Optional. Empty: the first car on the account.",
+      "help": "The car's VIN or name.",
       "show_if": {
         "source": [
           "fleet"
@@ -94,7 +95,8 @@
       "type": "string",
       "default": "",
       "title": "Login address or code",
-      "description": "Fallback: if the login does not reach the mirror, paste the address or code the callback page shows.",
+      "description": "Only if the login doesn't reach the mirror.",
+      "help": "If the login does not reach the mirror, paste the address or code the callback page shows.",
       "format": "password",
       "show_if": {
         "source": [
@@ -108,8 +110,8 @@
       "default": 4500,
       "minimum": 1,
       "title": "Requests per month",
-      "description": "Billed vehicle data calls per month. The module paces itself to last the month.",
-      "help": "Tesla's monthly $10 discount covers roughly this many requests. A parked car is left alone so it can sleep, driving and charging are read more often, and the card shows the last known values once the budget is used up.",
+      "description": "Billed vehicle data calls per month.",
+      "help": "The module paces itself to last the month.\n\nTesla's monthly $10 discount covers roughly this many requests. A parked car is left alone so it can sleep, driving and charging are read more often, and the card shows the last known values once the budget is used up.",
       "group": "Tesla Fleet API",
       "show_if": {
         "source": [
@@ -121,7 +123,7 @@
       "type": "string",
       "default": "",
       "title": "Home Assistant address",
-      "description": "The address of your Home Assistant, e.g. http://homeassistant.local:8123.",
+      "help": "The address of your Home Assistant, for example http://homeassistant.local:8123.",
       "format": "lan-url",
       "shared": true,
       "show_if": {
@@ -149,7 +151,8 @@
       "type": "string",
       "default": "",
       "title": "Entity prefix",
-      "description": "The car's entity name prefix, e.g. my_tesla (from sensor.my_tesla_battery_level).",
+      "description": "The car's entity name prefix.",
+      "help": "For example my_tesla (from sensor.my_tesla_battery_level).",
       "show_if": {
         "source": [
           "hass"
@@ -236,13 +239,15 @@
       "type": "boolean",
       "default": true,
       "title": "Charging animation",
-      "description": "A slow pulse travels along the battery line while the car charges. It makes the mirror redraw the screen continuously while charging; switch it off to save the Raspberry Pi work."
+      "description": "A slow pulse along the battery line while charging.",
+      "help": "It makes the mirror redraw the screen continuously while charging; switch it off to save the Raspberry Pi work."
     },
     "insurance_start": {
       "type": "string",
       "default": "",
       "title": "Start date",
-      "description": "Start of the insurance year, as YYYY-MM-DD. Blank: no mileage line.",
+      "description": "As YYYY-MM-DD. Empty: no mileage line.",
+      "help": "Start of the insurance year.",
       "pattern": "^(\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01]))?$",
       "pattern_message": "must be a date written as YYYY-MM-DD",
       "group": "Insurance mileage"
@@ -253,7 +258,8 @@
       "pattern": "^(\\d+([.,]\\d+)?)?$",
       "pattern_message": "must be a number such as 12345 or 12345.5",
       "title": "Odometer at start",
-      "description": "The odometer on the start date, in the unit above. Leave empty for no countdown; 0 is a brand-new car.",
+      "description": "Empty: no countdown. 0: a brand-new car.",
+      "help": "The odometer on the start date, in the unit above.",
       "group": "Insurance mileage"
     },
     "insurance_allowed": {
@@ -262,7 +268,8 @@
       "pattern": "^(\\d+([.,]\\d+)?)?$",
       "pattern_message": "must be a number such as 12000 or 12000.5",
       "title": "Allowed distance per year",
-      "description": "What your insurance allows per year, in the unit above. 0: no mileage line.",
+      "description": "Per year, in the unit above. 0: no mileage line.",
+      "help": "What your insurance allows per year.",
       "group": "Insurance mileage"
     },
     "interval": {
@@ -271,7 +278,8 @@
       "minimum": 5,
       "title": "Update interval",
       "unit": "s",
-      "description": "How often the card is redrawn. Tesla is asked only as often as the request budget allows."
+      "description": "How often the card is redrawn.",
+      "help": "Tesla is asked only as often as the request budget allows."
     }
   }
 }
