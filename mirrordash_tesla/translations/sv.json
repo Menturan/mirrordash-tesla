@@ -74,5 +74,11 @@
   "month_11": "nov",
   "month_12": "dec",
   "unreachable_no_data": "Når inte Tesla. Försöker igen snart.",
-  "hass_car_unavailable_no_data": "Home Assistant når inte bilen."
+  "hass_car_unavailable_no_data": "Home Assistant når inte bilen.",
+  "setup_step": "Steg {n} av {total} · {name}",
+  "setup_step_1": "Inställningar",
+  "setup_step_2": "Publik nyckel",
+  "setup_step_3": "Logga in",
+  "setup_step_4": "Registrera appen",
+  "setup_step_5": "Första avläsningen"
 }

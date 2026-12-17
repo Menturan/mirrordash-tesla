@@ -12,6 +12,8 @@ from .vehicle import Activity, VehicleState
 LOW_BATTERY = 20  # % below which the card warns
 LOW_PRESSURE_BAR = 2.5  # a tyre below this is drawn in the error colour
 OPEN_PARTS = ("doors", "windows", "trunk", "frunk")
+SETUP_STEPS = ("Settings", "Public key", "Log in", "Register the app", "First reading")
+SETUP_TOTAL = len(SETUP_STEPS)
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")  # English defaults
 
 
@@ -67,6 +69,16 @@ class CardBuilder:
     # ── Contexts for widget.html ──
     def message(self, text: str, icon: str) -> dict:
         return {"text": text, "icon": icon}
+
+    def progress(self, step: int, warning: bool) -> dict:
+        """The setup bar: one class per segment ("d" done, "n" now, "x" now and a problem, "" later) and the
+        label split around the step number, which the template draws in bold."""
+        now = "x" if warning else "n"
+        name = self.t(f"setup_step_{step}", SETUP_STEPS[step - 1])
+        label = self.t("setup_step", "Step {n} of {total} · {name}", n="\0", total=SETUP_TOTAL, name=name)
+        before, after = label.split("\0", 1)
+        return {"segments": ["d" if i < step else now if i == step else "" for i in range(1, SETUP_TOTAL + 1)],
+                "n": step, "before": before, "after": after}
 
     def login(self, url: str, qr: str) -> dict:
         return {

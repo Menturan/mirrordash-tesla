@@ -1375,3 +1375,58 @@ async def test_a_typed_prefix_picks_one_of_several_cars(tmp_path):
 async def test_home_assistant_needs_the_address_and_token_only(tmp_path):
     shown = await ha_module(tmp_path, ha_states(), token="", prefix="").render()
     assert "address and token" in shown["message"]["text"]
+
+
+# ── The setup progress bar ──
+def bar(shown):
+    p = shown["progress"]
+    return p["segments"], p["before"] + str(p["n"]) + p["after"]
+
+
+@pytest.mark.asyncio
+async def test_each_setup_step_shows_its_own_progress(tmp_path):
+    shown = await make_module(subdir(tmp_path, "1"), client_id="", logged_in=False).render()
+    assert bar(shown) == (["n", "", "", "", ""], "Step 1 of 5 · Settings")
+
+    module = make_module(subdir(tmp_path, "2"), logged_in=False, registered=False)
+    module.fetch = FakeFetch(Answer(None, "http 404"))
+    shown = await module.render()
+    assert shown["kind"] == "message"
+    assert bar(shown) == (["d", "x", "", "", ""], "Step 2 of 5 · Public key")  # a problem: the error colour
+
+    shown = await make_module(subdir(tmp_path, "3"), logged_in=False).render()
+    assert shown["kind"] == "login"
+    assert bar(shown) == (["d", "d", "n", "", ""], "Step 3 of 5 · Log in")
+
+    tesla = FakeTesla()
+    tesla.errors["/partner_accounts"] = "http 412"
+    shown = await make_module(subdir(tmp_path, "4"), tesla, registered=False).render()
+    assert bar(shown) == (["d", "d", "d", "x", ""], "Step 4 of 5 · Register the app")
+
+    tesla = FakeTesla()
+    tesla.errors["/api/1/vehicles"] = "offline"
+    shown = await make_module(subdir(tmp_path, "5"), tesla).render()
+    assert bar(shown) == (["d", "d", "d", "d", "n"], "Step 5 of 5 · First reading")
+
+
+@pytest.mark.asyncio
+async def test_the_progress_bar_is_gone_with_data_and_for_home_assistant_and_the_preview(tmp_path):
+    module = make_module(tmp_path)
+    shown = await module.render()
+    assert shown["kind"] == "data" and "progress" not in shown
+    again = make_module(tmp_path, clock=module.the_clock)
+    assert again.state is not None and again.progress(5) is None  # saved state: no bar after a restart either
+
+    hass = make_module(subdir(tmp_path, "h"), source="hass", hass_url="", hass_token="")
+    shown = await hass.render()
+    assert shown["kind"] == "message" and shown.get("progress") is None
+
+    preview = make_module(subdir(tmp_path, "p"), logged_in=False, registered=False, preview=True, client_id="")
+    assert preview.progress(3) is None
+
+
+@pytest.mark.asyncio
+async def test_the_progress_label_is_translated(draw):
+    module = draw(client_id="", logged_in=False)
+    html = await module.render()
+    assert "Steg" in html and "Inställningar" in html and html.count('aria-hidden="true"') >= 1

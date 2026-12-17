@@ -6,6 +6,15 @@
     .tesla .ic i, .tesla .ic svg { display: block; width: 100%; height: 100%; }
     .tesla .l { font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-dimmed-charcoal); }
 
+    /* setup progress: five segments, the step now in white (or the error colour when it is a problem) */
+    .t-prog { display: flex; flex-direction: column; gap: 8px; }
+    .t-segs { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+    .t-segs i { height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .14); }
+    .t-segs i.d { background: var(--color-standard-gray); }
+    .t-segs i.n { background: var(--color-high-contrast); box-shadow: 0 0 6px rgba(255, 255, 255, .6); }
+    .t-segs i.x { background: var(--color-error); }
+    .t-prog b { color: var(--color-high-contrast); font-weight: 400; }
+
     /* status line */
     .t-status { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 300; color: var(--color-high-contrast); }
     .t-status.is-charging { color: var(--color-status-online); }
@@ -123,6 +132,13 @@
 <div class="tesla">
     {% if show_header %}
     <h2 class="module-header">{{ heading or translations.get("title", "My car") }}</h2>
+    {% endif %}
+
+    {% if progress %}
+    <div class="t-prog">
+        <div class="t-segs" aria-hidden="true">{% for c in progress.segments %}<i{% if c %} class="{{ c }}"{% endif %}></i>{% endfor %}</div>
+        <span class="l">{{ progress.before }}<b>{{ progress.n }}</b>{{ progress.after }}</span>
+    </div>
     {% endif %}
 
     {% if kind == "message" %}

@@ -74,5 +74,11 @@
   "month_11": "Nov",
   "month_12": "Dec",
   "unreachable_no_data": "Can't reach Tesla. Trying again soon.",
-  "hass_car_unavailable_no_data": "Home Assistant can't reach the car."
+  "hass_car_unavailable_no_data": "Home Assistant can't reach the car.",
+  "setup_step": "Step {n} of {total} · {name}",
+  "setup_step_1": "Settings",
+  "setup_step_2": "Public key",
+  "setup_step_3": "Log in",
+  "setup_step_4": "Register the app",
+  "setup_step_5": "First reading"
 }

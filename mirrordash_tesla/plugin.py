@@ -250,10 +250,10 @@ class TeslaModule:
             return blocked
         await self.poll_if_due()
         if not self.auth.logged_in:  # Tesla refused the refresh token: a new login is the only way on
-            return self.login_card()
+            return self.login_card(step=3)
         note = self.fleet_note()
         if self.state is None:
-            return self.message(note or self.t("no_data", "Waiting for the car's data"), "cloud-off")
+            return self.message(note or self.t("no_data", "Waiting for the car's data"), "cloud-off", step=5)
         return self.data_card(note)
 
     async def fleet_blocker(self) -> str | None:
@@ -263,17 +263,17 @@ class TeslaModule:
             return blocked
         if self.budget.exhausted:
             note = self.t("budget_exhausted", "Monthly budget used up – showing the last known values")
-            return self.data_card(note) if self.state else self.message(note, "triangle-alert")
+            return self.data_card(note) if self.state else self.message(note, "triangle-alert", step=5)
         return None
 
     async def setup_blocker(self) -> str | None:
         if not self.preview and not (self.client_id and self.client_secret and self.domain):
             return self.message(self.t("setup_fleet", "Set up Tesla in the module's settings: client ID, client "
-                                       "secret and domain."), "settings")
+                                       "secret and domain."), "settings", step=1)
         if self.pasted and not self.preview:
             await self.auth.use_pasted(self.pasted)  # a code already used makes no call
         if not self.auth.logged_in:
-            return await self.key_blocker() or self.login_card()
+            return await self.key_blocker() or self.login_card(step=3)
         return await self.partner_blocker()
 
     async def key_blocker(self) -> str | None:
@@ -291,13 +291,13 @@ class TeslaModule:
             return None
         key = KEY_PROBLEM_KEYS[self.key_problem]
         return self.message(self.t(key, KEY_TEXTS[key], url=key_url(self.domain), domain=self.domain),
-                            "triangle-alert")
+                            "triangle-alert", step=2)
 
     async def partner_blocker(self) -> str | None:
         if not self.preview and not await self.ensure_partner():
             text = (self.partner_text(self.partner_problem) if self.partner_problem
                     else self.t("partner_waiting", "Waiting to register the app with Tesla. Trying again soon."))
-            return self.message(text, "triangle-alert")
+            return self.message(text, "triangle-alert", step=4)
         return None
 
     def fleet_note(self) -> str | None:
@@ -441,12 +441,20 @@ class TeslaModule:
         return self.t("hass_error", "Couldn't read Home Assistant.")
 
     # ── Cards ── the context comes from CardBuilder, the template from the mirror
-    def message(self, text: str, icon: str) -> str:
-        return self.render_template("widget.html", kind="message", message=self.card.message(text, icon))
+    def progress(self, step: int | None, warning: bool = False) -> dict | None:
+        """The setup bar of a Fleet card, only while no reading exists yet (never in the preview)."""
+        if step is None or self.preview or self.state is not None:
+            return None
+        return self.card.progress(step, warning)
 
-    def login_card(self) -> str:
+    def message(self, text: str, icon: str, step: int | None = None) -> str:
+        return self.render_template("widget.html", kind="message", message=self.card.message(text, icon),
+                                    progress=self.progress(step, icon == "triangle-alert"))
+
+    def login_card(self, step: int | None = None) -> str:
         url = self.login_address()
-        return self.render_template("widget.html", kind="login", login=self.card.login(url, qr_svg(url)))
+        return self.render_template("widget.html", kind="login", login=self.card.login(url, qr_svg(url)),
+                                    progress=self.progress(step))
 
     def data_card(self, note: str | None = None) -> str:
         return self.render_template("widget.html", kind="data", card=self.card.data(self.state, note),
