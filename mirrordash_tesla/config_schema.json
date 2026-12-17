@@ -151,7 +151,7 @@
       "type": "string",
       "default": "",
       "title": "Entity prefix",
-      "description": "The car's entity name prefix.",
+      "description": "Empty: the only car in Home Assistant.",
       "help": "For example my_tesla (from sensor.my_tesla_battery_level).",
       "show_if": {
         "source": [

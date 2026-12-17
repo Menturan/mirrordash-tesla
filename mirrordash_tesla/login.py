@@ -1,6 +1,7 @@
 """Helpers for the Tesla login: the mirror's address, the QR code for the phone, the callback's little page."""
 
 import html
+import ipaddress
 import socket
 
 import segno
@@ -25,9 +26,20 @@ def qr_svg(text: str) -> str:
     return segno.make(text, error="m").svg_inline(dark="#000", light="#fff", border=2, omitsize=True)
 
 
-def page(text: str) -> HTMLResponse:
+def from_home_network(host: str | None) -> bool:
+    """Is this caller on the home network? The core forwards a module's routes without any login, so the module
+    checks: a private, loopback or link-local address is home, anything else (public, unparsable, None) is not.
+    Python counts 100.64.0.0/10 (carrier-grade NAT, Tailscale) as not private: that stays refused, which is fine."""
+    try:
+        address = ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback or address.is_link_local
+
+
+def page(text: str, status: int = 200) -> HTMLResponse:
     """The little page the login callback shows in the phone's browser: no scripts, no assets."""
     body = (f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>Tesla</title><body style="font-family:sans-serif;max-width:30em;margin:3em auto;padding:0 1em">'
             f'<h1>Tesla</h1><p>{html.escape(text)}</p></body>')
-    return HTMLResponse(body)
+    return HTMLResponse(body, status_code=status)

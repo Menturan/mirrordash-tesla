@@ -17,7 +17,15 @@ from mirrordash_tesla.vehicle import Activity, Tires, VehicleState
 from mirrordash_tesla.vehicle_logic import merge_asleep, pick_vehicle
 
 from .fleet_helpers import NOW, Answer
-from .tesla_fakes import DOMAIN, FakeTesla, make_module, subdir
+from .tesla_fakes import (
+    DOMAIN,
+    HOME,
+    FakeFetch,
+    FakeRequest,
+    FakeTesla,
+    make_module,
+    subdir,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +55,7 @@ async def test_not_logged_in_shows_the_login_address_and_its_qr_code(tmp_path):
 @pytest.mark.asyncio
 async def test_the_login_route_redirects_to_tesla_with_the_mirrors_callback_in_the_state(tmp_path):
     module = make_module(tmp_path, logged_in=False)
-    response = await module.login()
+    response = await module.login(HOME)
     location = urlsplit(response.headers["location"])
     query = parse_qs(location.query)
     assert location.netloc == "auth.tesla.com" and query["client_id"] == ["id"]
@@ -59,8 +67,8 @@ async def test_the_login_route_redirects_to_tesla_with_the_mirrors_callback_in_t
 @pytest.mark.asyncio
 async def test_the_callback_logs_in_and_registers_the_partner(tmp_path):
     module = make_module(tmp_path, logged_in=False, registered=False)
-    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
-    response = await module.callback(code="the-code", state=state)
+    state = parse_qs(urlsplit((await module.login(HOME)).headers["location"]).query)["state"][0]
+    response = await module.callback(HOME, code="the-code", state=state)
     assert module.auth.logged_in
     assert module.partner.registered(DOMAIN)
     assert "Logged in to Tesla." in response.body.decode()
@@ -72,8 +80,8 @@ async def test_the_callback_logs_in_and_registers_the_partner(tmp_path):
 @pytest.mark.asyncio
 async def test_a_callback_with_the_wrong_state_does_not_log_in(tmp_path):
     module = make_module(tmp_path, logged_in=False)
-    await module.login()
-    response = await module.callback(code="the-code", state="bogus")
+    await module.login(HOME)
+    response = await module.callback(HOME, code="the-code", state="bogus")
     assert not module.auth.logged_in
     assert "did not work" in response.body.decode()
 
@@ -83,8 +91,8 @@ async def test_a_failed_partner_registration_is_shown_on_the_callback_page_and_t
     tesla = FakeTesla()
     tesla.errors["/partner_accounts"] = "http 412"
     module = make_module(tmp_path, tesla, logged_in=False, registered=False)
-    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
-    response = await module.callback(code="c", state=state)
+    state = parse_qs(urlsplit((await module.login(HOME)).headers["location"]).query)["state"][0]
+    response = await module.callback(HOME, code="c", state=state)
     assert "registering your app failed" in response.body.decode()
     shown = await module.render()
     assert shown["kind"] == "message" and "refused the registration" in shown["message"]["text"]
@@ -391,7 +399,7 @@ def ha_states(prefix="my_tesla", battery="68", charging="charging"):
 
 
 def ha_module(tmp_path, states, error=None, **settings):
-    module = make_module(tmp_path, source="hass", url="http://ha:8123", token="t", prefix="my_tesla", **settings)
+    module = make_module(tmp_path, **{"source": "hass", "url": "http://ha:8123", "token": "t", "prefix": "my_tesla", **settings})
     module.fetch_json = MagicMock(side_effect=None)
     calls = []
 
@@ -716,8 +724,8 @@ async def test_a_code_pasted_earlier_is_not_sent_again_after_a_callback_login(tm
     module = make_module(tmp_path, logged_in=False, auth_response="old-pasted-code")
     await module.render()
     assert module.auth.logged_in
-    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
-    await module.callback(code="callback-code", state=state)
+    state = parse_qs(urlsplit((await module.login(HOME)).headers["location"]).query)["state"][0]
+    await module.callback(HOME, code="callback-code", state=state)
     for _ in range(3):
         module.the_clock.advance(3600)
         await module.render()
@@ -867,8 +875,8 @@ async def test_the_callback_page_gives_the_partner_problem_in_english(tmp_path):
     tesla = FakeTesla()
     tesla.errors["/partner_accounts"] = "http 412"
     module = translated(make_module(tmp_path, tesla, logged_in=False, registered=False), "sv")
-    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
-    body = (await module.callback(code="c", state=state)).body.decode()
+    state = parse_qs(urlsplit((await module.login(HOME)).headers["location"]).query)["state"][0]
+    body = (await module.callback(HOME, code="c", state=state)).body.decode()
     assert "Tesla refused the registration (HTTP 412)" in body
 
 
@@ -1220,12 +1228,150 @@ async def test_a_callback_that_waits_for_the_screen_answers_in_time_and_finishes
         return await tesla(url, **kwargs)
 
     module = make_module(tmp_path, tesla, logged_in=False, registered=False)
-    state = parse_qs(urlsplit((await module.login()).headers["location"]).query)["state"][0]
+    state = parse_qs(urlsplit((await module.login(HOME)).headers["location"]).query)["state"][0]
     module.fetch_json = fetch_when_screen_is_on
-    response = await module.callback(code="the-code", state=state)
+    response = await module.callback(HOME, code="the-code", state=state)
     assert "finishes logging in as soon as its screen is on" in response.body.decode()
     assert not module.auth.logged_in
     screen_on.set()
     await asyncio.wait_for(module.login_task, 2)
     assert module.auth.logged_in and module.partner.registered(DOMAIN)
     assert module.changed.is_set() and module.next_poll_at is None
+
+
+# ── The login only from the home network ──
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["8.8.8.8", "93.184.216.34", None, "not-an-ip"])
+async def test_the_login_routes_refuse_callers_outside_the_home_network(tmp_path, host):
+    module = make_module(tmp_path, logged_in=False, registered=False)
+    outside = FakeRequest(host)
+    response = await module.login(outside)
+    assert response.status_code == 403 and "home network" in response.body.decode()
+    response = await module.callback(outside, code="the-code", state="s")
+    assert response.status_code == 403 and not module.auth.logged_in
+    assert module.tesla.calls == []  # no token call
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["192.168.1.20", "10.0.0.7", "172.16.5.5", "127.0.0.1", "::1", "169.254.1.1", "fd00::1"])
+async def test_the_login_routes_accept_private_and_loopback_callers(tmp_path, host):
+    module = make_module(tmp_path, logged_in=False)
+    assert (await module.login(FakeRequest(host))).status_code == 302
+    assert (await module.callback(FakeRequest(host), error="access_denied")).status_code == 200
+
+
+# ── The public key check before the login ──
+def key_module(tmp_path, answer=None, **settings):
+    module = make_module(tmp_path, logged_in=False, registered=False, **settings)
+    module.fetch = FakeFetch(answer)
+    return module
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, text", [
+    (Answer(None, "http 404"), "No public key at https://me.example.org/.well-known/appspecific/com.tesla.3p.public-key.pem yet."),
+    (Answer(None, "rejected"), "No public key at"),
+    (Answer(b"Put your public key here"), "is not a public key yet"),
+    (Answer(None, "offline"), "Can't reach me.example.org"),
+    (Answer(None, "http 503"), "Can't reach me.example.org"),
+])
+async def test_a_failed_key_check_shows_a_message_instead_of_the_login_card(tmp_path, answer, text):
+    module = key_module(tmp_path, answer)
+    shown = await module.render()
+    assert shown["kind"] == "message" and text in shown["message"]["text"]
+    url, kwargs = module.fetch.calls[0]
+    assert url.endswith("/.well-known/appspecific/com.tesla.3p.public-key.pem")
+    assert kwargs == {"max_age": 0, "cache": False, "timeout": 10}
+
+
+@pytest.mark.asyncio
+async def test_the_key_check_is_repeated_at_most_every_60_seconds(tmp_path):
+    module = key_module(tmp_path, Answer(None, "http 404"))
+    await module.render()
+    module.the_clock.advance(59)
+    assert (await module.render())["kind"] == "message"
+    assert len(module.fetch.calls) == 1
+    module.the_clock.advance(2)
+    await module.render()
+    assert len(module.fetch.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_passed_key_check_shows_the_login_card_and_is_not_repeated(tmp_path):
+    module = key_module(tmp_path)
+    assert (await module.render())["kind"] == "login"
+    module.the_clock.advance(3600)
+    assert (await module.render())["kind"] == "login"
+    assert len(module.fetch.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_login_card_follows_once_the_key_is_there(tmp_path):
+    module = key_module(tmp_path, Answer(None, "http 404"))
+    assert (await module.render())["kind"] == "message"
+    module.fetch.answer = Answer(module_key())
+    module.the_clock.advance(61)
+    assert (await module.render())["kind"] == "login"
+
+
+def module_key():
+    from .tesla_fakes import KEY
+    return KEY
+
+
+@pytest.mark.asyncio
+async def test_the_preview_and_a_registered_app_never_check_the_key(tmp_path):
+    preview = make_module(tmp_path, preview=True, logged_in=False)
+    preview.fetch = FakeFetch(Answer(None, "http 404"))
+    await preview.render()
+    registered = make_module(subdir(tmp_path, "r"), logged_in=False)
+    registered.fetch = FakeFetch(Answer(None, "http 404"))
+    assert (await registered.render())["kind"] == "login"
+    assert preview.fetch.calls == [] and registered.fetch.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_logged_in_module_does_not_check_the_key(tmp_path):
+    module = make_module(tmp_path)
+    module.fetch = FakeFetch(Answer(None, "http 404"))
+    assert (await module.render())["kind"] == "data"
+    assert module.fetch.calls == []
+
+
+# ── The Domain setting ──
+@pytest.mark.parametrize("typed", ["http://me.example.org", "me.example.org/callback", "Me.Example.Org", " https://me.example.org/ "])
+def test_the_domain_setting_is_read_in_any_form(tmp_path, typed):
+    assert make_module(tmp_path, domain=typed).domain == "me.example.org"
+
+
+# ── Home Assistant: the prefix is optional ──
+@pytest.mark.asyncio
+async def test_without_a_prefix_the_only_car_is_used(tmp_path):
+    shown = await ha_module(tmp_path, ha_states(), prefix="").render()
+    assert shown["kind"] == "data" and shown["card"]["hero"]["pct"] == "68"
+
+
+@pytest.mark.asyncio
+async def test_without_a_prefix_and_without_a_car_the_card_says_so(tmp_path):
+    shown = await ha_module(tmp_path, [], prefix="").render()
+    assert shown["message"]["text"] == "No Tesla found in Home Assistant."
+
+
+@pytest.mark.asyncio
+async def test_without_a_prefix_and_with_several_cars_they_are_listed(tmp_path):
+    states = ha_states() + ha_states(prefix="model_y")
+    shown = await ha_module(tmp_path, states, prefix="").render()
+    assert "Several cars" in shown["message"]["text"] and "model_y, my_tesla" in shown["message"]["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_typed_prefix_picks_one_of_several_cars(tmp_path):
+    states = ha_states() + ha_states(prefix="model_y", battery="40")
+    shown = await ha_module(tmp_path, states, prefix="model_y").render()
+    assert shown["card"]["hero"]["pct"] == "40"
+
+
+@pytest.mark.asyncio
+async def test_home_assistant_needs_the_address_and_token_only(tmp_path):
+    shown = await ha_module(tmp_path, ha_states(), token="", prefix="").render()
+    assert "address and token" in shown["message"]["text"]

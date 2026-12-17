@@ -26,6 +26,29 @@ CHARGING = {"response": {
     "drive_state": {"shift_state": None}}}
 
 
+class FakeRequest:
+    """The bit of a request the login routes read: who is calling."""
+
+    def __init__(self, host):
+        self.client = MagicMock(host=host)
+
+
+HOME = FakeRequest("192.168.1.20")  # a phone on the home network
+KEY = b"-----BEGIN PUBLIC KEY-----\nMFkw\n-----END PUBLIC KEY-----\n"
+
+
+class FakeFetch:
+    """The mirror's raw fetch: answers the public key check with `answer`, and remembers its calls."""
+
+    def __init__(self, answer=None):
+        self.answer = answer or Answer(KEY)
+        self.calls: list[tuple[str, dict]] = []
+
+    async def __call__(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        return self.answer
+
+
 class FakeTesla:
     """fetch_json for the module: answers Tesla's token, partner, vehicle list and vehicle_data calls."""
 
@@ -66,6 +89,7 @@ def make_module(tmp_path, tesla=None, logged_in=True, registered=True, clock=Non
     module.translate = lambda key, default=None: default
     module.tesla = tesla or FakeTesla()
     module.fetch_json = module.tesla
+    module.fetch = FakeFetch()
     module.the_clock = clock
     return module
 
@@ -73,7 +97,7 @@ def make_module(tmp_path, tesla=None, logged_in=True, registered=True, clock=Non
 def callback_state(module) -> str:
     """The state Tesla would hand back: the one in the login address the module started."""
     import asyncio
-    response = asyncio.run(module.login())
+    response = asyncio.run(module.login(HOME))
     return parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
 
 

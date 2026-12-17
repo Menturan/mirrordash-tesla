@@ -27,7 +27,7 @@ The time of full charge is fixed when the car is read, so it does not drift whil
 ## Two sources
 
 - **Tesla Fleet API**: the mirror asks Tesla directly. Needs a free Tesla developer app and a public key on a web address of yours (GitHub Pages works). One-time login with your phone.
-- **Home Assistant**: reads the entities of HA's *Tesla Fleet* or *Teslemetry* integration. Needs only HA's address, a long-lived token and the entity prefix. HA's integrations disable the *Shift state* (and *Speed*) entities by default, so driving is never detected: enable the *Shift state* entity to see *Driving*, otherwise the card shows *Parked*.
+- **Home Assistant**: reads the entities of HA's *Tesla Fleet* or *Teslemetry* integration. Needs only HA's address and a long-lived token; the entity prefix is only needed when HA has several cars. HA's integrations disable the *Shift state* (and *Speed*) entities by default, so driving is never detected: enable the *Shift state* entity to see *Driving*, otherwise the card shows *Parked*.
 
 Step by step: **[docs/SETUP.md](docs/SETUP.md)**. The `pages-template/` folder holds the files for the web address.
 
@@ -60,13 +60,13 @@ Or paste `git+https://github.com/Menturan/mirrordash-tesla.git` under **Modules 
 | :--- | :--- |
 | Data from | *Tesla Fleet API* or *Home Assistant*. |
 | Client ID, Client secret | Your Tesla app's credentials (Fleet API). The secret is a password setting. |
-| Domain | Where your public key is hosted, e.g. `yourname.github.io` (Fleet API). |
+| Domain | Where your public key is hosted, e.g. `yourname.github.io` (Fleet API). Any form of the address works (`https://…`, with a path, upper case). |
 | Region | *Europe, Middle East and Africa* or *North America and Asia-Pacific* (Fleet API). |
 | Car | Optional VIN or name; blank is the first car (Fleet API). Changing it (or the order of your cars) drops the old car's saved values and schedule. |
 | Login address or code | Fallback: paste the address the callback page shows if the login did not reach the mirror (Fleet API). |
 | Requests per month | The Fleet API budget that paces polling (4500). |
 | Home Assistant address, Access token | Your HA's address and a long-lived token (HA). Shared by all Tesla cards on the mirror. |
-| Entity prefix | The car's entity name prefix, e.g. `my_tesla` (HA). |
+| Entity prefix | Optional: the car's entity name prefix, e.g. `my_tesla` (HA). Empty uses the only car in HA; with several the card lists them. |
 | Show | Which fields the card shows (see above). |
 | Distance unit | Same as the mirror, km, miles or mil. |
 | Charging animation | The slow pulse along the battery line while charging (on). Off saves the Raspberry Pi work. |

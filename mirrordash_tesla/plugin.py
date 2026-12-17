@@ -6,14 +6,18 @@ from datetime import datetime, timedelta
 from math import ceil
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter  # on the mirror already: not in pyproject's dependencies
+from fastapi import (  # on the mirror already: not in pyproject's dependencies
+    APIRouter,
+    Request,
+)
 from fastapi.responses import RedirectResponse
 
 from .budget import Budget
 from .card import CardBuilder
 from .fields import DEFAULTS
 from .fleet.auth import AUDIENCE_EU, AUDIENCE_NA, TeslaAuth, now_utc
-from .fleet.partner import PartnerRegistration
+from .fleet.key_check import check_key
+from .fleet.partner import PartnerRegistration, key_url
 from .fleet.poller import (
     SUSPEND,
     Plan,
@@ -26,8 +30,8 @@ from .fleet.schedule import Schedule, too_far
 from .fleet.source import MAX_WAIT, TeslaSource
 from .hass.source import fetch_state
 from .insurance import InsuranceStore
-from .login import mirror_address, page, qr_svg
-from .parse import parse_date, parse_float, parse_positive_int, to_km
+from .login import from_home_network, mirror_address, page, qr_svg
+from .parse import parse_date, parse_domain, parse_float, parse_positive_int, to_km
 from .state_store import StateStore
 from .units import resolve_unit
 from .vehicle import Activity
@@ -45,6 +49,15 @@ PARTNER_TEXTS = {
     "no_token": "Tesla did not accept the client ID and secret. Check them in the settings.",
     "refused": "Tesla refused the registration (HTTP {code}). Is your public key reachable at {url} ?",
 }
+# What a failed public key check says, translated on the card by its key
+KEY_TEXTS = {
+    "key_missing": "No public key at {url} yet. Check the file is there and, on GitHub Pages, that .nojekyll is too.",
+    "key_not_a_key": "The file at {url} is not a public key yet. Paste your public key into it.",
+    "key_unreachable": "Can't reach {domain} to check the public key. Trying again soon.",
+}
+KEY_PROBLEM_KEYS = {"missing": "key_missing", "not_a_key": "key_not_a_key", "unreachable": "key_unreachable"}
+KEY_RECHECK = 60  # seconds before a failed key check is made again
+HOME_ONLY = "The Tesla login only works from your home network."
 
 
 def unreadable_insurance(config, start, odometer, allowed) -> bool:
@@ -113,7 +126,10 @@ class TeslaModule:
         self.source_kind = config.get("source", "fleet")
         self.client_id = config.get("client_id", "").strip()
         self.client_secret = config.get("client_secret", "").strip()
-        self.domain = config.get("domain", "").strip().removeprefix("https://").strip("/")
+        self.domain = parse_domain(config.get("domain", ""))
+        self.key_passed = False  # the public key was found on the domain: not checked again while the module runs
+        self.key_problem: str | None = None  # a KEY_PROBLEM_KEYS key of the last failed check
+        self.key_checked_at = None  # when the last failed check was made
         self.vehicle_wanted = config.get("vehicle", "")
         self.vehicle_key, saved_wanted = self.store.load_vehicle()  # the car the saved values and schedule are of
         if saved_wanted is not None and saved_wanted != self.vehicle_wanted:  # the Car setting was changed
@@ -162,17 +178,22 @@ class TeslaModule:
     def login_address(self) -> str:
         return f"http://{mirror_address()}{self.api_path}/login"
 
-    async def login(self):
-        """GET <api_path>/login: on to Tesla's login page. Open to the home network, but it only redirects."""
+    async def login(self, request: Request):
+        """GET <api_path>/login: on to Tesla's login page. The core forwards it to anyone, so only the home
+        network gets an answer; it only redirects."""
+        if not from_home_network(request.client.host if request.client else None):
+            return page(HOME_ONLY, 403)
         if not (self.client_id and self.client_secret and self.domain):
             return page("Set up the module first: enter the client ID, client secret and domain in its settings.")
         callback = f"http://{mirror_address()}{self.api_path}/callback"
         return RedirectResponse(self.auth.start_login(callback), status_code=302)
 
-    async def callback(self, code: str = "", state: str = "", error: str = ""):
+    async def callback(self, request: Request, code: str = "", state: str = "", error: str = ""):
         """GET <api_path>/callback?code=…&state=…: Tesla's answer, passed on by the callback page on the domain.
         The mirror's fetch_json waits while its screen is off, but the route must answer within the SDK's 30 s:
-        the login runs as a task that goes on after a "finishes when the screen is on" answer."""
+        the login runs as a task that goes on after a "finishes when the screen is on" answer. Home network only."""
+        if not from_home_network(request.client.host if request.client else None):
+            return page(HOME_ONLY, 403)
         if error or not code:
             return page("Tesla did not log you in. Go back and try again from the mirror's login address.")
         task = asyncio.ensure_future(self.finish_login(code, state or None))
@@ -252,8 +273,25 @@ class TeslaModule:
         if self.pasted and not self.preview:
             await self.auth.use_pasted(self.pasted)  # a code already used makes no call
         if not self.auth.logged_in:
-            return self.login_card()
+            return await self.key_blocker() or self.login_card()
         return await self.partner_blocker()
+
+    async def key_blocker(self) -> str | None:
+        """Before the login: a message when the public key is not on the domain yet, else None (the login card
+        follows). Not checked in the preview, once the app is registered, or again after a pass; a failure is
+        checked again after KEY_RECHECK seconds, in between the card repeats it."""
+        if self.preview or self.key_passed or self.partner.registered(self.domain):
+            return None
+        now = self.clock()
+        if self.key_checked_at is None or (now - self.key_checked_at).total_seconds() >= KEY_RECHECK:
+            self.key_problem = await check_key(lambda *args, **kwargs: self.fetch(*args, **kwargs), self.domain)
+            self.key_checked_at = self.clock()  # the fetch may have waited for the screen
+            self.key_passed = self.key_problem is None
+        if self.key_problem is None:
+            return None
+        key = KEY_PROBLEM_KEYS[self.key_problem]
+        return self.message(self.t(key, KEY_TEXTS[key], url=key_url(self.domain), domain=self.domain),
+                            "triangle-alert")
 
     async def partner_blocker(self) -> str | None:
         if not self.preview and not await self.ensure_partner():
@@ -356,9 +394,9 @@ class TeslaModule:
     async def render_hass(self) -> str:
         url, token, prefix = ((self.hass_url or "http://homeassistant.local:8123", "preview", PREVIEW_PREFIX)
                               if self.preview else (self.hass_url, self.hass_token, self.hass_prefix))
-        if not (url and token and prefix):
+        if not (url and token):
             return self.message(self.t("setup_hass", "Set up Tesla in the module's settings: Home Assistant "
-                                       "address, token and entity prefix."), "settings")
+                                       "address and token."), "settings")
         state, problem = await fetch_state(self.fetch_json, url, token, prefix, self.state, self.clock)
         note = None
         if problem:
@@ -390,6 +428,11 @@ class TeslaModule:
             return self.t("hass_car_unavailable_no_data", "Home Assistant can't reach the car.")
         if problem.key == "car_unavailable":
             return self.t("hass_car_unavailable", "Home Assistant can't reach the car – showing the last known values")
+        if problem.key == "no_entities" and not prefix:
+            return self.t("hass_no_car", "No Tesla found in Home Assistant.")
+        if problem.key == "several_cars":
+            return self.t("hass_several", "Several cars in Home Assistant: set the entity prefix to one of {list}.",
+                          list=", ".join(problem.candidates[:5]))
         if problem.key == "no_entities":
             text = self.t("hass_no_entities", "No Tesla found with the prefix “{prefix}”.", prefix=prefix)
             if problem.candidates:

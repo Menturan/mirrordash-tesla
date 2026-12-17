@@ -11,6 +11,7 @@ import pytest
 from mirrordash_tesla import plugin
 
 from .failure_fakes import run_day
+from .tesla_fakes import HOME
 
 
 @pytest.fixture(autouse=True)
@@ -86,9 +87,9 @@ async def test_a_partner_registration_that_fails_while_the_mirror_restarts_is_no
 async def test_a_pasted_code_followed_by_a_callback_login_stays_logged_in_without_a_token_call_per_render(tmp_path):
     async def callback_login(day, step):
         if step == 240:  # two hours in: the owner logs in properly through the callback
-            response = await day.module.login()
+            response = await day.module.login(HOME)
             state = parse_qs(urlsplit(response.headers["location"]).query)["state"][0]
-            await day.module.callback(code="callback-code", state=state)
+            await day.module.callback(HOME, code="callback-code", state=state)
 
     day = await run_day(tmp_path, logged_in=False, settings={"auth_response": "old-pasted-code"},
                         between=callback_login)

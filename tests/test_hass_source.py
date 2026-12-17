@@ -269,3 +269,23 @@ def test_an_unavailable_charging_sensor_alone_also_keeps_the_previous_activity()
     charging, _ = read(car(**{"sensor.charging": ent(f"sensor.{P}_charging", "charging")}))
     state, _ = read(car(**{"sensor.charging": ent(f"sensor.{P}_charging", "unknown")}), charging)
     assert state.activity is Activity.CHARGING
+
+
+def test_an_empty_prefix_uses_the_only_car():
+    state, problem = to_state(car(), "", None, NOW)
+    assert problem is None and state.battery_level is not None
+
+
+def test_an_empty_prefix_without_a_car_is_no_entities_without_candidates():
+    state, problem = to_state([ent("sensor.light_power", "3")], "  ", None, NOW)
+    assert state is None and problem.key == "no_entities" and problem.candidates == ()
+
+
+def test_an_empty_prefix_with_several_cars_lists_them():
+    state, problem = to_state(car() + [ent("sensor.model_y_battery_level", "50", "%")], "", None, NOW)
+    assert state is None and problem.key == "several_cars" and problem.candidates == ("model_y", "my_tesla")
+
+
+def test_a_typed_prefix_still_works_with_several_cars():
+    state, problem = to_state(car() + [ent("sensor.model_y_battery_level", "50", "%")], P, None, NOW)
+    assert problem is None and state is not None

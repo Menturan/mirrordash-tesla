@@ -2,6 +2,7 @@
 
 from datetime import date
 from math import isfinite
+from urllib.parse import urlsplit
 
 from .units import KM_PER_MIL, KM_PER_MILE
 
@@ -39,3 +40,17 @@ def parse_positive_int(value, default: int) -> int:
 def to_km(value: float, unit: str) -> float:
     """The inverse of units.convert_km: what the owner typed in the card's unit, as kilometres."""
     return value * {"miles": KM_PER_MILE, "mil": KM_PER_MIL}.get(unit, 1.0)
+
+
+def parse_domain(text) -> str:
+    """The host name in what was typed for the Domain: "Name.GitHub.io", "http://name.github.io/callback" and
+    "https://name.github.io/" all give "name.github.io" (lower case, no scheme, port or path); nothing usable is ""."""
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "//" + text
+    try:
+        return urlsplit(text).hostname or ""
+    except ValueError:
+        return ""

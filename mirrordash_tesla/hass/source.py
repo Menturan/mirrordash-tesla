@@ -1,8 +1,8 @@
 """Read the car from Home Assistant's REST API.
 
-The owner gives the HA address, a long-lived token and the entity prefix of the car (for example
+The owner gives the HA address, a long-lived token and, optionally, the entity prefix of the car (for example
 "my_tesla"), as created by HA's Tesla Fleet or Teslemetry integration. One GET of /api/states gives every
-entity; we keep those whose object id starts with the prefix.
+entity; we keep those whose object id starts with the prefix. Without a prefix the only car is used.
 
 HA builds entity ids from the entity's English NAME, not from the integration's key, so
 "Battery level" becomes sensor.my_tesla_battery_level. The tables below are keyed by (domain, suffix) with
@@ -27,7 +27,7 @@ DRIVING_SHIFTS = {"d", "r", "n"}  # tesla_fleet gives p/d/r/n
 class HassProblem:
     """Why the car couldn't be read. `key` is for the card's message; `candidates` for the settings hint."""
 
-    key: str  # "rejected", "offline", "invalid", "no_entities", "car_unavailable", or fetch_json's own error
+    key: str  # "rejected", "offline", "invalid", "no_entities", "several_cars", "car_unavailable", or fetch_json's own error
     candidates: tuple[str, ...] = ()  # prefixes that look like a Tesla (they have a "battery_level")
 
 
@@ -186,7 +186,13 @@ def to_state(states_json, prefix: str, previous: VehicleState | None,
     `now` caps updated_at and gives asleep_since, which survives from the previous state."""
     if not isinstance(states_json, list):
         return None, HassProblem("invalid")
-    car = _entities_of_car(states_json, prefix.strip().rstrip("_"))
+    prefix = prefix.strip().rstrip("_")
+    if not prefix:  # none typed: the car is the only one HA has
+        found = candidate_prefixes(states_json)
+        if len(found) != 1:
+            return None, HassProblem("several_cars" if found else "no_entities", found)
+        prefix = found[0]
+    car = _entities_of_car(states_json, prefix)
     # A too short prefix ("my") matches other things ("my_tesla_..." suffixes); a real car has one of these
     if ("sensor", "battery_level") not in car and ("binary_sensor", "status") not in car:
         return None, HassProblem("no_entities", candidate_prefixes(states_json))
