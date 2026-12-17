@@ -1,6 +1,6 @@
 [project]
 name = "mirrordash-tesla"
-version = "0.1.0"
+version = "1.0.0rc1"
 description = "Your Tesla's battery, charging and status, from Tesla's Fleet API or Home Assistant"
 requires-python = ">=3.14"
 license = "MIT"  # LICENSE: yours to change; the template it came from asks nothing (MIT-0)
